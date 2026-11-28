@@ -14,9 +14,11 @@ import {
 } from 'lucide-react-native';
 import { ApiError } from '@/api';
 import {
-  getQrTrainings,
-  resolveBuildingQr,
+  cachedQrBuilding,
+  loadQrBuilding,
+  QrTrainingsError,
   type BuildingQrResolution,
+  type QrBuilding,
   type Training,
 } from '@/api/qr';
 import {
@@ -107,6 +109,8 @@ export default function TrainingScreen() {
   const [packageBytes, setPackageBytes] = useState<number | null>(null);
   const attempt = useRef<TrainingAttempt | null>(null);
   const abort = useRef<AbortController | null>(null);
+  /** Only the latest load applies what it read (a cached draw and its re-check never interleave with an older one). */
+  const loadTurn = useRef(0);
   const modes = allowedTrainingModes(training?.allowedModes);
 
   const load = useCallback(async () => {
@@ -115,24 +119,25 @@ export default function TrainingScreen() {
       setLoading(false);
       return;
     }
-    setLoading(true);
-    setError('');
-    setProblem(null);
-    try {
-      // Always online: a downloaded package never grants access, the QR and the allowed list are checked again.
-      const resolved = await resolveBuildingQr(qr);
+    const turn = ++loadTurn.current;
+    const accountId = account?.id;
+    let saidRemoved = false;
+    const show = async ({ building: resolved, trainings: list }: QrBuilding) => {
       setBuilding(resolved);
       if (!resolved.hasAccess) {
         setProblem('needs-code');
         return;
       }
-      const list = await getQrTrainings(qr);
       const found = list.find((item) => item.id === trainingId) ?? null;
       setTraining(found);
       setRemoved(!found);
-      if (!found) setError('Bài tập không còn trong danh sách được phép của tòa nhà.');
+      if (!found) {
+        saidRemoved = true;
+        setError('Bài tập không còn trong danh sách được phép của tòa nhà.');
+      } else if (saidRemoved) setError('');
       const saved =
-        found && account ? await readDownload(account.id, found.id).catch(() => null) : null;
+        found && accountId ? await readDownload(accountId, found.id).catch(() => null) : null;
+      if (turn !== loadTurn.current) return;
       setNewVersion(!!(found && saved && isNewerRelease(saved, found)));
       const allowed = allowedTrainingModes(found?.allowedModes);
       setMode((current) =>
@@ -144,12 +149,31 @@ export default function TrainingScreen() {
               ? allowed[0]
               : null,
       );
-    } catch (issue) {
+    };
+    setLoading(true);
+    setError('');
+    setProblem(null);
+    try {
+      // Coming from the QR screen the answer is seconds old: draw from it now, the check below still runs.
+      const cached = accountId ? cachedQrBuilding(accountId, qr) : null;
+      if (cached?.building.hasAccess) {
+        await show(cached);
+        if (turn !== loadTurn.current) return;
+        setLoading(false);
+      }
+      // Always online: a downloaded package never grants access, the QR and the allowed list are checked again.
+      const fresh = await loadQrBuilding(accountId, qr);
+      if (turn !== loadTurn.current) return;
+      await show(fresh);
+    } catch (raw) {
+      if (turn !== loadTurn.current) return;
+      const issue = raw instanceof QrTrainingsError ? raw.cause : raw;
+      if (raw instanceof QrTrainingsError) setBuilding(raw.building);
       const kind = qrProblemOf(issue);
       if (kind) setProblem(kind);
       else setError(describe(issue, 'Không tải được bài tập.'));
     } finally {
-      setLoading(false);
+      if (turn === loadTurn.current) setLoading(false);
     }
   }, [qr, trainingId, params.mode, account?.id]);
 
@@ -649,8 +673,8 @@ export default function TrainingScreen() {
           )}
           {Platform.OS === 'android' && (
             <Text variant="small" dim style={{ textAlign: 'center', lineHeight: 18 }}>
-              Nếu bạn cho camera quyền “Chỉ lần này”, Android có thể tự đóng ứng dụng khi đang tải. Hãy chọn “Khi dùng
-              ứng dụng” trong Cài đặt quyền để việc tải không bị ngắt.
+              Nếu bạn cho camera quyền “Chỉ lần này”, Android có thể tự đóng ứng dụng khi đang tải.
+              Hãy chọn “Khi dùng ứng dụng” trong Cài đặt quyền để việc tải không bị ngắt.
             </Text>
           )}
         </>
