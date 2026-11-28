@@ -1,7 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
 import { router, useLocalSearchParams } from 'expo-router';
 import * as Crypto from 'expo-crypto';
-import { KeyboardAvoidingView, Platform, Pressable, ScrollView, StyleSheet, View } from 'react-native';
+import {
+  KeyboardAvoidingView,
+  Platform,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  View,
+} from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { BookOpen, History, Lock } from 'lucide-react-native';
 import { ApiError } from '@/api';
@@ -20,6 +27,7 @@ import { Notice, PageHeader } from '@/components/ui/Screen';
 import { StateView } from '@/components/ui/StateScreen';
 import { Text } from '@/components/ui/Text';
 import { aiContextFromParams, aiContextLabel, aiSuggestions } from '@/features/ai/suggestions';
+import { aiPollDelay } from '@/features/ai/poll-delay';
 import { useSession } from '@/store/SessionProvider';
 import { colors, fonts } from '@/theme/tokens';
 
@@ -121,23 +129,31 @@ export default function AiScreen() {
   const pendingId = requests.find((item) => PENDING.includes(item.status))?.requestId;
   useEffect(() => {
     if (!pendingId) return;
-    let inFlight = false;
-    const id = setInterval(() => {
-      // A slow network (> 5 s) used to stack overlapping requests.
-      if (inFlight) return;
-      inFlight = true;
+    let active = true;
+    let attempt = 0;
+    let timer: ReturnType<typeof setTimeout>;
+    // One check at a time: the next wait starts when the answer is back, so a slow network never stacks requests.
+    // 1 s, 2 s, 3 s, then every 5 s: a quick answer shows in about a second instead of after the first 5 s tick.
+    const check = () => {
       void getAiRequest(pendingId)
-        .then((next) =>
+        .then((next) => {
+          if (!active) return;
           setRequests((current) =>
             current.map((item) => (item.requestId === next.requestId ? next : item)),
-          ),
-        )
-        .catch((issue) => setError(describe(issue)))
+          );
+        })
+        .catch((issue) => {
+          if (active) setError(describe(issue));
+        })
         .finally(() => {
-          inFlight = false;
+          if (active) timer = setTimeout(check, aiPollDelay(attempt++));
         });
-    }, 5000);
-    return () => clearInterval(id);
+    };
+    timer = setTimeout(check, aiPollDelay(attempt++));
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
   }, [pendingId]);
 
   async function submit(preset?: string) {
@@ -291,7 +307,13 @@ const styles = StyleSheet.create({
   text: { fontSize: 14, lineHeight: 21 },
   citations: { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
   dots: { flexDirection: 'row', gap: 6, paddingVertical: 4 },
-  suggestions: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, paddingHorizontal: 16, paddingTop: 8 },
+  suggestions: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+    paddingHorizontal: 16,
+    paddingTop: 8,
+  },
   suggestion: {
     paddingHorizontal: 12,
     paddingVertical: 8,
