@@ -63,7 +63,9 @@ async function database(): Promise<SQLiteDatabase> {
         session_id TEXT PRIMARY KEY, kind TEXT NOT NULL, generation INTEGER NOT NULL, expires_at TEXT NOT NULL,
         manifest_path TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending'
       );
-      CREATE INDEX IF NOT EXISTS unity_events_pending ON unity_events(session_id, sequence) WHERE state='pending';`);
+      CREATE INDEX IF NOT EXISTS unity_events_pending ON unity_events(session_id, sequence) WHERE state='pending';
+      CREATE INDEX IF NOT EXISTS bridge_messages_type_handled ON bridge_messages(type, handled);
+      CREATE INDEX IF NOT EXISTS bridge_messages_session_type ON bridge_messages(session_id, type);`);
     const columns = await db.getAllAsync<{ name: string }>('PRAGMA table_info(bridge_messages)');
     if (!columns.some((column) => column.name === 'received_at'))
       await db.execAsync('ALTER TABLE bridge_messages ADD COLUMN received_at INTEGER');
