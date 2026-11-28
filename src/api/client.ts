@@ -71,6 +71,8 @@ function errorMessage(payload: unknown, status: number): string {
 
 /** How long a JSON API call may take before it counts as a lost connection. */
 export const DEFAULT_TIMEOUT_MS = 15_000;
+/** Calls that send JSON (event sync of up to 500 events, complete, prepare) do more work on the server: give them longer. */
+export const WRITE_TIMEOUT_MS = 30_000;
 
 export const apiClient = {
   async request<T>(path: string, options: ApiRequestOptions = {}): Promise<T> {
@@ -97,7 +99,9 @@ export const apiClient = {
     const url = buildUrl(path, options.query);
     // JSON calls give up after a while (a dead connection otherwise spins forever); a raw body is an upload and may
     // legitimately take longer, so it only gets a timeout when the caller asks for one.
-    const timeoutMs = options.timeoutMs ?? (options.body === undefined ? DEFAULT_TIMEOUT_MS : 0);
+    const timeoutMs =
+      options.timeoutMs ??
+      (options.body !== undefined ? 0 : hasJsonBody ? WRITE_TIMEOUT_MS : DEFAULT_TIMEOUT_MS);
     const controller = new AbortController();
     const cancel = () => controller.abort(options.signal?.reason);
     if (options.signal?.aborted) cancel();

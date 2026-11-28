@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { deferred, mockFetch, json } from '../support/http.mjs';
-const { apiClient, DEFAULT_TIMEOUT_MS } = await import('../../src/api/client.ts');
+const { apiClient, DEFAULT_TIMEOUT_MS, WRITE_TIMEOUT_MS } = await import('../../src/api/client.ts');
 const { NetworkError, isNetworkError } = await import('../../src/api/types/common.ts');
 test('query arrays append to existing query without losing false or zero', async (t) => {
   const calls = mockFetch(t, () => json(200, {}));
@@ -49,11 +49,11 @@ const hang = (call) =>
     if (call.signal.aborted) stop();
     else call.signal.addEventListener('abort', stop, { once: true });
   });
-test('a JSON call that gets no answer in 15 s fails as a NetworkError', async (t) => {
+test('a read that gets no answer in 15 s fails as a NetworkError', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const calls = mockFetch(t, hang);
   const pending = assert.rejects(
-    apiClient.request('/items', { json: { a: 1 } }),
+    apiClient.request('/items'),
     (issue) =>
       issue instanceof NetworkError &&
       isNetworkError(issue) &&
@@ -62,6 +62,18 @@ test('a JSON call that gets no answer in 15 s fails as a NetworkError', async (t
   await Promise.resolve();
   assert.equal(DEFAULT_TIMEOUT_MS, 15_000);
   t.mock.timers.tick(DEFAULT_TIMEOUT_MS - 1);
+  assert.equal(calls[0].signal.aborted, false);
+  t.mock.timers.tick(1);
+  await pending;
+  assert.equal(calls[0].signal.aborted, true);
+});
+test('a call that sends JSON gets 30 s before it fails as a NetworkError', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const calls = mockFetch(t, hang);
+  const pending = assert.rejects(apiClient.request('/items', { json: { a: 1 } }), NetworkError);
+  await Promise.resolve();
+  assert.equal(WRITE_TIMEOUT_MS, 30_000);
+  t.mock.timers.tick(WRITE_TIMEOUT_MS - 1);
   assert.equal(calls[0].signal.aborted, false);
   t.mock.timers.tick(1);
   await pending;
