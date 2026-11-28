@@ -57,6 +57,7 @@ import {
   pinFromSession,
   type TrainingMode,
 } from '@/features/training/session-contract';
+import { createProgressGate } from '@/features/training/progress-throttle';
 import { isOfflineError, subscribeTrainingRuntime } from '@/features/training/training-runtime';
 import { UNITY_UNAVAILABLE_MESSAGE, unityBridge } from '@/features/training/unity-bridge.native';
 import { useSession } from '@/store/SessionProvider';
@@ -279,10 +280,13 @@ export default function TrainingScreen() {
     abort.current = controller;
     setError('');
     setPhase({ name: 'downloading', session, progress: null });
+    const worthDrawing = createProgressGate();
     try {
       const manifestPath = await downloadTrainingPackage(session, {
         signal: controller.signal,
         onProgress: (progress) => {
+          // Many native reports a second: redraw only when what the screen shows changes (or every 200 ms).
+          if (!worthDrawing(progress)) return;
           if (progress.totalBytes > 0) setPackageBytes(progress.totalBytes);
           setPhase({ name: 'downloading', session, progress });
         },
