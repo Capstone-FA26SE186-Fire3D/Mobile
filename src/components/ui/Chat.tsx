@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import { useRef, type ReactNode } from 'react';
 import { Pressable, StyleSheet, TextInput, View, type TextInputProps } from 'react-native';
 import { ArrowUpRight } from 'lucide-react-native';
 import { colors, fonts } from '@/theme/tokens';
@@ -42,14 +42,18 @@ export function Composer({
   sendLabel?: string;
   footnote?: string;
 }) {
+  const inputRef = useRef<TextInput>(null);
   return (
     <View style={styles.composer}>
       <View style={styles.inputRow}>
         <TextInput
+          ref={inputRef}
           accessibilityLabel={label}
           value={value}
           onChangeText={onChangeText}
           multiline
+          scrollEnabled
+          submitBehavior="newline"
           placeholderTextColor={colors.dim}
           selectionColor={colors.ember}
           {...input}
@@ -60,7 +64,10 @@ export function Composer({
           accessibilityLabel={sendLabel}
           accessibilityState={{ disabled: !canSend, busy }}
           disabled={!canSend}
-          onPress={onSend}
+          onPress={() => {
+            inputRef.current?.focus();
+            onSend();
+          }}
           style={!canSend && { opacity: 0.45 }}
         >
           {({ pressed }) => (
@@ -94,6 +101,7 @@ const styles = StyleSheet.create({
   mine: { borderColor: colors.ember, backgroundColor: colors.emberSoft },
   text: { fontSize: 14, lineHeight: 21 },
   composer: {
+    flexShrink: 0,
     gap: 6,
     padding: 12,
     backgroundColor: colors.surface,
