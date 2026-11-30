@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { router, useLocalSearchParams } from 'expo-router';
 import * as Crypto from 'expo-crypto';
 import {
+  Keyboard,
   KeyboardAvoidingView,
   Platform,
   Pressable,
@@ -29,7 +30,7 @@ import { Text } from '@/components/ui/Text';
 import { aiContextFromParams, aiContextLabel, aiSuggestions } from '@/features/ai/suggestions';
 import { aiPollDelay } from '@/features/ai/poll-delay';
 import { useSession } from '@/store/SessionProvider';
-import { colors, fonts } from '@/theme/tokens';
+import { colors } from '@/theme/tokens';
 
 function describe(issue: unknown): string {
   if (issue instanceof ApiError) {
@@ -104,6 +105,27 @@ export default function AiScreen() {
   const [error, setError] = useState('');
   const keyRef = useRef<string | null>(null);
   const scroll = useRef<ScrollView>(null);
+  const followLatest = useRef(true);
+  const [keyboardVisible, setKeyboardVisible] = useState(() => Keyboard.isVisible());
+
+  useEffect(() => {
+    const show = Keyboard.addListener(
+      Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow',
+      () => setKeyboardVisible(true),
+    );
+    const hide = Keyboard.addListener(
+      Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide',
+      () => setKeyboardVisible(false),
+    );
+    return () => {
+      show.remove();
+      hide.remove();
+    };
+  }, []);
+
+  function scrollToLatest() {
+    if (followLatest.current) scroll.current?.scrollToEnd({ animated: false });
+  }
 
   async function refresh() {
     if (!account) return;
@@ -164,7 +186,9 @@ export default function AiScreen() {
     setError('');
     keyRef.current ??= Crypto.randomUUID();
     try {
-      replace(await submitAiQuestion(text, aiContext, keyRef.current));
+      const accepted = await submitAiQuestion(text, aiContext, keyRef.current);
+      followLatest.current = true;
+      replace(accepted);
       if (!preset) setQuestion('');
       keyRef.current = null;
       setQuota(await getAiQuota());
@@ -190,10 +214,10 @@ export default function AiScreen() {
   const thread = [...requests].reverse();
 
   return (
-    <SafeAreaView style={styles.safe} edges={['top', 'left', 'right', 'bottom']}>
-      <KeyboardAvoidingView
-        style={{ flex: 1 }}
-        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+    <KeyboardAvoidingView style={styles.safe} behavior="padding" keyboardVerticalOffset={0}>
+      <SafeAreaView
+        style={styles.safe}
+        edges={keyboardVisible ? ['top', 'left', 'right'] : ['top', 'left', 'right', 'bottom']}
       >
         <View style={styles.header}>
           <PageHeader title="Trợ lý AI" subtitle={subtitle} onBack={() => router.back()}>
@@ -210,8 +234,17 @@ export default function AiScreen() {
         </View>
         <ScrollView
           ref={scroll}
+          testID="ai-thread"
+          style={styles.viewport}
           contentContainerStyle={styles.thread}
-          onContentSizeChange={() => scroll.current?.scrollToEnd({ animated: false })}
+          keyboardShouldPersistTaps="handled"
+          scrollEventThrottle={16}
+          onScroll={({ nativeEvent: { contentOffset, contentSize, layoutMeasurement } }) => {
+            followLatest.current =
+              contentSize.height - layoutMeasurement.height - contentOffset.y <= 32;
+          }}
+          onLayout={scrollToLatest}
+          onContentSizeChange={scrollToLatest}
         >
           {!account ? (
             <Notice>Đăng nhập học viên để hỏi AI và xem lịch sử.</Notice>
@@ -287,13 +320,14 @@ export default function AiScreen() {
             }
           />
         )}
-      </KeyboardAvoidingView>
-    </SafeAreaView>
+      </SafeAreaView>
+    </KeyboardAvoidingView>
   );
 }
 
 const styles = StyleSheet.create({
   safe: { flex: 1, backgroundColor: colors.bg },
+  viewport: { flex: 1, minHeight: 0 },
   header: { paddingHorizontal: 16, paddingVertical: 6 },
   context: {
     flexDirection: 'row',
