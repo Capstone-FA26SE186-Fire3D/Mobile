@@ -14,8 +14,8 @@ import {
   X,
 } from 'lucide-react-native';
 import {
-  getQrTrainings,
-  resolveBuildingQr,
+  loadQrBuilding,
+  QrTrainingsError,
   verifyParticipationCode,
   type BuildingQrResolution,
   type Training,
@@ -75,12 +75,18 @@ export default function QrBuildingScreen() {
     setError('');
     setFailure(null);
     try {
-      const resolved = await resolveBuildingQr(token);
-      setBuilding(resolved);
+      // Resolve and list together: the mission board no longer waits for two round trips in a row.
+      const loaded = await loadQrBuilding(account.id, token);
+      setBuilding(loaded.building);
+      setTrainings(loaded.trainings);
       if (pendingRef.current === token) await setPendingQrToken(null);
-      if (resolved.hasAccess) setTrainings(await getQrTrainings(token));
-      else setTrainings([]);
-    } catch (issue) {
+    } catch (raw) {
+      // The QR resolved but its list failed: the building still shows, with the list's own error under it.
+      const issue = raw instanceof QrTrainingsError ? raw.cause : raw;
+      if (raw instanceof QrTrainingsError) {
+        setBuilding(raw.building);
+        if (pendingRef.current === token) await setPendingQrToken(null).catch(() => undefined);
+      }
       const kind = failureOf(issue);
       if (kind) setFailure(kind);
       else setError(describe(issue));

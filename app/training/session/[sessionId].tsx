@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { router, useLocalSearchParams } from 'expo-router';
 import { ActivityIndicator, StyleSheet, View } from 'react-native';
 import { CloudUpload, Hourglass, Play, RefreshCw, RotateCcw } from 'lucide-react-native';
@@ -66,57 +66,90 @@ export default function TrainingSessionResultScreen() {
     };
   }, [qrParam, account?.id, trainingId]);
 
-  const load = useCallback(async () => {
-    if (!sessionId) return;
-    setBusy(true);
-    try {
-      let local = { pendingEvents: 0, completion: null as string | null, launched: false };
-      if (unityBridge.available) {
-        await pumpTrainingRuntime();
-        local = await localSessionState(sessionId);
-      }
-      const completionPending = local.completion !== null && local.completion !== 'completed';
-      const localWaiting = local.pendingEvents > 0 || completionPending;
-      const waiting = (offline: boolean) =>
-        presentWaiting({ pendingEvents: local.pendingEvents, completionPending, offline });
-      let session;
+  // `turn` numbers the loads so only the latest one draws; `pumping` is the turn still inside its sync pass.
+  const loads = useRef({ turn: 0, pumping: 0 });
+  const load = useCallback(
+    async (pump = true) => {
+      if (!sessionId) return;
+      const state = loads.current;
+      // The sync pass of a running load reports "synced" before that load has read anything from BE: it will read the
+      // fresh state itself, so a second load here only doubled GET session + GET result and raced the first to draw.
+      if (!pump && state.pumping === state.turn && state.pumping !== 0) return;
+      const turn = ++state.turn;
+      const current = () => turn === state.turn;
+      setBusy(true);
       try {
-        session = await getTrainingSession(sessionId);
-      } catch (issue) {
-        if (isOfflineError(issue) && (localWaiting || local.launched)) {
-          setView({ stage: 'awaiting', waiting: waiting(true) });
-          return;
+        let local = { pendingEvents: 0, completion: null as string | null, launched: false };
+        if (unityBridge.available) {
+          if (pump) {
+            state.pumping = turn;
+            try {
+              await pumpTrainingRuntime();
+            } finally {
+              if (state.pumping === turn) state.pumping = 0;
+            }
+            if (!current()) return;
+          }
+          local = await localSessionState(sessionId);
+          if (!current()) return;
         }
-        throw issue;
-      }
-      if (session.hasResult || session.status === 'Completed') {
+        const completionPending = local.completion !== null && local.completion !== 'completed';
+        const localWaiting = local.pendingEvents > 0 || completionPending;
+        const waiting = (offline: boolean) =>
+          presentWaiting({ pendingEvents: local.pendingEvents, completionPending, offline });
+        let session;
         try {
-          const result = await getTrainingResult(sessionId);
-          setView({ stage: 'completed', result });
-          if (account && trainingId && mode) await clearAttempt(account.id, trainingId, mode);
-          return;
+          session = await getTrainingSession(sessionId);
         } catch (issue) {
-          if (!(issue instanceof ApiError) || issue.status !== 409) throw issue;
+          if (!current()) return;
+          if (isOfflineError(issue) && (localWaiting || local.launched)) {
+            setView({ stage: 'awaiting', waiting: waiting(true) });
+            return;
+          }
+          throw issue;
         }
+        if (!current()) return;
+        if (session.hasResult || session.status === 'Completed') {
+          try {
+            const result = await getTrainingResult(sessionId);
+            if (!current()) return;
+            setView({ stage: 'completed', result });
+            if (account && trainingId && mode) await clearAttempt(account.id, trainingId, mode);
+            return;
+          } catch (issue) {
+            if (!current()) return;
+            if (!(issue instanceof ApiError) || issue.status !== 409) throw issue;
+          }
+        }
+        if (session.status === 'AwaitingSync' || session.status === 'Completed' || localWaiting)
+          setView({ stage: 'awaiting', waiting: waiting(false) });
+        else {
+          const open = await unityHolds(sessionId);
+          if (current()) setView({ stage: 'running', open });
+        }
+      } catch (issue) {
+        if (current()) setView({ stage: 'error', message: describeSyncError(issue) });
+      } finally {
+        // A superseded load leaves the spinner to the load that replaced it.
+        if (current()) setBusy(false);
       }
-      if (session.status === 'AwaitingSync' || session.status === 'Completed' || localWaiting)
-        setView({ stage: 'awaiting', waiting: waiting(false) });
-      else setView({ stage: 'running', open: await unityHolds(sessionId) });
-    } catch (issue) {
-      setView({ stage: 'error', message: describeSyncError(issue) });
-    } finally {
-      setBusy(false);
-    }
-  }, [sessionId, account?.id, trainingId, mode]);
+    },
+    [sessionId, account?.id, trainingId, mode],
+  );
 
   useEffect(() => {
+    const state = loads.current;
     void load();
+    return () => {
+      // Another session (or leaving the screen): whatever is still in flight must not draw.
+      state.turn += 1;
+    };
   }, [load]);
 
   useEffect(
     () =>
       subscribeTrainingRuntime((event) => {
-        if (event.kind === 'synced' && event.sessionId === sessionId) void load();
+        if (event.kind === 'synced' && event.sessionId === sessionId) void load(false);
       }),
     [sessionId, load],
   );

@@ -1,7 +1,15 @@
 import { useEffect, useRef, useState } from 'react';
 import { router, useLocalSearchParams } from 'expo-router';
 import * as Crypto from 'expo-crypto';
-import { KeyboardAvoidingView, Platform, Pressable, ScrollView, StyleSheet, View } from 'react-native';
+import {
+  Keyboard,
+  KeyboardAvoidingView,
+  Platform,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  View,
+} from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { BookOpen, History, Lock } from 'lucide-react-native';
 import { ApiError } from '@/api';
@@ -20,8 +28,9 @@ import { Notice, PageHeader } from '@/components/ui/Screen';
 import { StateView } from '@/components/ui/StateScreen';
 import { Text } from '@/components/ui/Text';
 import { aiContextFromParams, aiContextLabel, aiSuggestions } from '@/features/ai/suggestions';
+import { aiPollDelay } from '@/features/ai/poll-delay';
 import { useSession } from '@/store/SessionProvider';
-import { colors, fonts } from '@/theme/tokens';
+import { colors } from '@/theme/tokens';
 
 function describe(issue: unknown): string {
   if (issue instanceof ApiError) {
@@ -96,6 +105,27 @@ export default function AiScreen() {
   const [error, setError] = useState('');
   const keyRef = useRef<string | null>(null);
   const scroll = useRef<ScrollView>(null);
+  const followLatest = useRef(true);
+  const [keyboardVisible, setKeyboardVisible] = useState(() => Keyboard.isVisible());
+
+  useEffect(() => {
+    const show = Keyboard.addListener(
+      Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow',
+      () => setKeyboardVisible(true),
+    );
+    const hide = Keyboard.addListener(
+      Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide',
+      () => setKeyboardVisible(false),
+    );
+    return () => {
+      show.remove();
+      hide.remove();
+    };
+  }, []);
+
+  function scrollToLatest() {
+    if (followLatest.current) scroll.current?.scrollToEnd({ animated: false });
+  }
 
   async function refresh() {
     if (!account) return;
@@ -121,23 +151,31 @@ export default function AiScreen() {
   const pendingId = requests.find((item) => PENDING.includes(item.status))?.requestId;
   useEffect(() => {
     if (!pendingId) return;
-    let inFlight = false;
-    const id = setInterval(() => {
-      // A slow network (> 5 s) used to stack overlapping requests.
-      if (inFlight) return;
-      inFlight = true;
+    let active = true;
+    let attempt = 0;
+    let timer: ReturnType<typeof setTimeout>;
+    // One check at a time: the next wait starts when the answer is back, so a slow network never stacks requests.
+    // 1 s, 2 s, 3 s, then every 5 s: a quick answer shows in about a second instead of after the first 5 s tick.
+    const check = () => {
       void getAiRequest(pendingId)
-        .then((next) =>
+        .then((next) => {
+          if (!active) return;
           setRequests((current) =>
             current.map((item) => (item.requestId === next.requestId ? next : item)),
-          ),
-        )
-        .catch((issue) => setError(describe(issue)))
+          );
+        })
+        .catch((issue) => {
+          if (active) setError(describe(issue));
+        })
         .finally(() => {
-          inFlight = false;
+          if (active) timer = setTimeout(check, aiPollDelay(attempt++));
         });
-    }, 5000);
-    return () => clearInterval(id);
+    };
+    timer = setTimeout(check, aiPollDelay(attempt++));
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
   }, [pendingId]);
 
   async function submit(preset?: string) {
@@ -148,7 +186,9 @@ export default function AiScreen() {
     setError('');
     keyRef.current ??= Crypto.randomUUID();
     try {
-      replace(await submitAiQuestion(text, aiContext, keyRef.current));
+      const accepted = await submitAiQuestion(text, aiContext, keyRef.current);
+      followLatest.current = true;
+      replace(accepted);
       if (!preset) setQuestion('');
       keyRef.current = null;
       setQuota(await getAiQuota());
@@ -174,10 +214,10 @@ export default function AiScreen() {
   const thread = [...requests].reverse();
 
   return (
-    <SafeAreaView style={styles.safe} edges={['top', 'left', 'right', 'bottom']}>
-      <KeyboardAvoidingView
-        style={{ flex: 1 }}
-        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+    <KeyboardAvoidingView style={styles.safe} behavior="padding" keyboardVerticalOffset={0}>
+      <SafeAreaView
+        style={styles.safe}
+        edges={keyboardVisible ? ['top', 'left', 'right'] : ['top', 'left', 'right', 'bottom']}
       >
         <View style={styles.header}>
           <PageHeader title="Trợ lý AI" subtitle={subtitle} onBack={() => router.back()}>
@@ -194,8 +234,17 @@ export default function AiScreen() {
         </View>
         <ScrollView
           ref={scroll}
+          testID="ai-thread"
+          style={styles.viewport}
           contentContainerStyle={styles.thread}
-          onContentSizeChange={() => scroll.current?.scrollToEnd({ animated: false })}
+          keyboardShouldPersistTaps="handled"
+          scrollEventThrottle={16}
+          onScroll={({ nativeEvent: { contentOffset, contentSize, layoutMeasurement } }) => {
+            followLatest.current =
+              contentSize.height - layoutMeasurement.height - contentOffset.y <= 32;
+          }}
+          onLayout={scrollToLatest}
+          onContentSizeChange={scrollToLatest}
         >
           {!account ? (
             <Notice>Đăng nhập học viên để hỏi AI và xem lịch sử.</Notice>
@@ -271,13 +320,14 @@ export default function AiScreen() {
             }
           />
         )}
-      </KeyboardAvoidingView>
-    </SafeAreaView>
+      </SafeAreaView>
+    </KeyboardAvoidingView>
   );
 }
 
 const styles = StyleSheet.create({
   safe: { flex: 1, backgroundColor: colors.bg },
+  viewport: { flex: 1, minHeight: 0 },
   header: { paddingHorizontal: 16, paddingVertical: 6 },
   context: {
     flexDirection: 'row',
@@ -291,7 +341,13 @@ const styles = StyleSheet.create({
   text: { fontSize: 14, lineHeight: 21 },
   citations: { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
   dots: { flexDirection: 'row', gap: 6, paddingVertical: 4 },
-  suggestions: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, paddingHorizontal: 16, paddingTop: 8 },
+  suggestions: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+    paddingHorizontal: 16,
+    paddingTop: 8,
+  },
   suggestion: {
     paddingHorizontal: 12,
     paddingVertical: 8,
