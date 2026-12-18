@@ -88,6 +88,31 @@ export default function TrainingScreen() {
   const trainingId = typeof params.trainingId === 'string' ? params.trainingId : '';
   const qr = typeof params.qr === 'string' ? params.qr : '';
   const { account } = useSession();
+  const requestedMode = typeof params.mode === 'string' ? params.mode : '';
+  // Reset all loaded data synchronously when the owner or route changes. An old
+  // training must not remain actionable while the new QR permission is loading.
+  return (
+    <TrainingPreparation
+      key={JSON.stringify([account?.id, trainingId, qr, requestedMode])}
+      account={account}
+      trainingId={trainingId}
+      qr={qr}
+      requestedMode={requestedMode}
+    />
+  );
+}
+
+function TrainingPreparation({
+  account,
+  trainingId,
+  qr,
+  requestedMode,
+}: {
+  account: ReturnType<typeof useSession>['account'];
+  trainingId: string;
+  qr: string;
+  requestedMode: string;
+}) {
   const [training, setTraining] = useState<Training | null>(null);
   const [building, setBuilding] = useState<BuildingQrResolution | null>(null);
   const [mode, setMode] = useState<TrainingMode | null>(null);
@@ -107,9 +132,27 @@ export default function TrainingScreen() {
   const [packageBytes, setPackageBytes] = useState<number | null>(null);
   const attempt = useRef<TrainingAttempt | null>(null);
   const abort = useRef<AbortController | null>(null);
+  // A response belongs to the account, QR, training and mode that requested it.
+  // Update during render so a late response cannot beat the effect cleanup.
+  const contextKey = JSON.stringify([account?.id, trainingId, qr, mode]);
+  const requestScope = useRef({ key: contextKey, generation: 0 });
+  if (requestScope.current.key !== contextKey) {
+    requestScope.current = { key: contextKey, generation: requestScope.current.generation + 1 };
+  }
+  const captureScope = () => {
+    const generation = requestScope.current.generation;
+    return () => requestScope.current.generation === generation;
+  };
+  const loadContextKey = JSON.stringify([account?.id, trainingId, qr, requestedMode]);
+  const loadScope = useRef({ key: loadContextKey, generation: 0 });
+  if (loadScope.current.key !== loadContextKey) {
+    loadScope.current = { key: loadContextKey, generation: loadScope.current.generation + 1 };
+  }
   const modes = allowedTrainingModes(training?.allowedModes);
 
   const load = useCallback(async () => {
+    const generation = ++loadScope.current.generation;
+    const isCurrent = () => loadScope.current.generation === generation;
     if (!qr) {
       setError('Hãy mở bài tập bằng cách quét QR của tòa nhà.');
       setLoading(false);
@@ -121,44 +164,65 @@ export default function TrainingScreen() {
     try {
       // Always online: a downloaded package never grants access, the QR and the allowed list are checked again.
       const resolved = await resolveBuildingQr(qr);
+      if (!isCurrent()) return;
       setBuilding(resolved);
       if (!resolved.hasAccess) {
         setProblem('needs-code');
         return;
       }
       const list = await getQrTrainings(qr);
+      if (!isCurrent()) return;
       const found = list.find((item) => item.id === trainingId) ?? null;
       setTraining(found);
       setRemoved(!found);
       if (!found) setError('Bài tập không còn trong danh sách được phép của tòa nhà.');
       const saved =
         found && account ? await readDownload(account.id, found.id).catch(() => null) : null;
+      if (!isCurrent()) return;
       setNewVersion(!!(found && saved && isNewerRelease(saved, found)));
       const allowed = allowedTrainingModes(found?.allowedModes);
       setMode((current) =>
         current && allowed.includes(current)
           ? current
-          : allowed.includes(params.mode as TrainingMode)
-            ? (params.mode as TrainingMode)
+          : allowed.includes(requestedMode as TrainingMode)
+            ? (requestedMode as TrainingMode)
             : allowed.length === 1
               ? allowed[0]
               : null,
       );
     } catch (issue) {
+      if (!isCurrent()) return;
       const kind = qrProblemOf(issue);
       if (kind) setProblem(kind);
       else setError(describe(issue, 'Không tải được bài tập.'));
     } finally {
-      setLoading(false);
+      if (isCurrent()) setLoading(false);
     }
-  }, [qr, trainingId, params.mode, account?.id]);
+  }, [qr, trainingId, requestedMode, account?.id]);
 
   useEffect(() => {
     void load();
   }, [load]);
 
   // Leaving the screen stops the download; verified files stay on the device and the next visit resumes from them.
-  useEffect(() => () => abort.current?.abort(), []);
+  useEffect(
+    () => () => {
+      requestScope.current.generation += 1;
+      loadScope.current.generation += 1;
+      abort.current?.abort();
+    },
+    [],
+  );
+
+  useEffect(() => {
+    abort.current?.abort();
+    attempt.current = null;
+    setPhase({ name: 'pick' });
+    setBusy(false);
+    setSeatsFull(false);
+    setOffline(false);
+    setScenarioOnly(null);
+  }, [account?.id, trainingId, qr]);
 
   /** Restores an unfinished attempt of this mode (crash, back navigation) without creating anything. */
   useEffect(() => {
@@ -186,7 +250,7 @@ export default function TrainingScreen() {
     return () => {
       active = false;
     };
-  }, [account?.id, trainingId, mode]);
+  }, [account?.id, trainingId, mode, qr]);
 
   /** "Bài đã tải": remembered only after the package is verified on this device; never URLs, codes or grants. */
   async function rememberDownload(session: TrainingSession) {
@@ -207,6 +271,7 @@ export default function TrainingScreen() {
 
   /** `isCurrent` lets a restore drop its result when the mode changed during the (seconds long) package check. */
   async function showPrepared(session: TrainingSession, isCurrent: () => boolean = () => true) {
+    if (!isCurrent()) return;
     pinFromSession(session);
     if (unityBridge.available) {
       const cached = await cachedPackagePath(pinFromSession(session)).catch(() => null);
@@ -221,36 +286,46 @@ export default function TrainingScreen() {
   }
 
   async function prepare() {
-    if (!account || !mode || !training) return;
+    if (loading || busy || !account || !mode || !training || training.id !== trainingId) return;
+    const isCurrent = captureScope();
     setBusy(true);
     setError('');
     setNotice('');
     try {
       let current = await getOrCreateAttempt(account.id, training.id, mode);
-      let session = await getTrainingSession(
-        (await prepareTrainingSession(training.id, mode, current.prepareKey)).id,
-      );
+      if (!isCurrent()) return;
+      const first = await prepareTrainingSession(training.id, mode, current.prepareKey);
+      if (!isCurrent()) return;
+      let session = await getTrainingSession(first.id);
+      if (!isCurrent()) return;
       if (session.status !== 'Prepared') {
         // The key replayed an expired or already played preparation: this is a new attempt with a new key.
         await clearAttempt(account.id, training.id, mode);
+        if (!isCurrent()) return;
         current = await getOrCreateAttempt(account.id, training.id, mode);
-        session = await getTrainingSession(
-          (await prepareTrainingSession(training.id, mode, current.prepareKey)).id,
-        );
+        if (!isCurrent()) return;
+        const next = await prepareTrainingSession(training.id, mode, current.prepareKey);
+        if (!isCurrent()) return;
+        session = await getTrainingSession(next.id);
+        if (!isCurrent()) return;
         if (session.status !== 'Prepared')
           throw new Error('BE không trả phiên chuẩn bị mới. Hãy thử lại.');
       }
-      attempt.current = await bindPreparedSession(account.id, current, session.id);
-      await showPrepared(session);
+      const bound = await bindPreparedSession(account.id, current, session.id);
+      if (!isCurrent()) return;
+      attempt.current = bound;
+      await showPrepared(session, isCurrent);
     } catch (issue) {
+      if (!isCurrent()) return;
       setError(describe(issue, 'Không chuẩn bị được phiên.'));
     } finally {
-      setBusy(false);
+      if (isCurrent()) setBusy(false);
     }
   }
 
   async function download(session: TrainingSession) {
     if (abort.current) return;
+    const isCurrent = captureScope();
     const controller = new AbortController();
     abort.current = controller;
     setError('');
@@ -259,22 +334,27 @@ export default function TrainingScreen() {
       const manifestPath = await downloadTrainingPackage(session, {
         signal: controller.signal,
         onProgress: (progress) => {
+          if (!isCurrent()) return;
           if (progress.totalBytes > 0) setPackageBytes(progress.totalBytes);
           setPhase({ name: 'downloading', session, progress });
         },
       });
+      if (!isCurrent()) return;
       void rememberDownload(session);
       setPhase({ name: 'ready', session, manifestPath });
     } catch (issue) {
+      if (!isCurrent()) return;
       setPhase({ name: 'prepared', session });
       setError(describe(issue, 'Không tải được gói nhiệm vụ.'));
     } finally {
-      abort.current = null;
+      if (abort.current === controller) abort.current = null;
     }
   }
 
   async function start(session: TrainingSession, manifestPath: string) {
     if (!account || !mode || !attempt.current?.startKey) return;
+    const isCurrent = captureScope();
+    let currentAttempt = attempt.current;
     setBusy(true);
     setError('');
     setNotice('');
@@ -282,13 +362,22 @@ export default function TrainingScreen() {
     setLaunched(false);
     try {
       if (unityBridge.available) await assertTrainingPackageReady(session, manifestPath);
-      const started = await startTrainingSession(session, attempt.current.startKey, async () => {
-        attempt.current = await rotateStartKey(account.id, attempt.current!);
-        return attempt.current.startKey!;
-      });
+      if (!isCurrent()) return;
+      const started = await startTrainingSession(
+        session,
+        currentAttempt.startKey!,
+        async () => {
+          currentAttempt = await rotateStartKey(account.id, currentAttempt);
+          if (isCurrent()) attempt.current = currentAttempt;
+          return currentAttempt.startKey!;
+        },
+        isCurrent,
+      );
+      if (!isCurrent()) return;
       setPhase({ name: 'playing', session: started.session, manifestPath });
-      await launchStartedSession(started, manifestPath, 0, account.id);
+      await launchStartedSession(started, manifestPath, 0, account.id, isCurrent);
     } catch (issue) {
+      if (!isCurrent()) return;
       if (issue instanceof PackageNotReady) {
         setPhase({ name: 'prepared', session });
         setError(issue.message);
@@ -300,7 +389,7 @@ export default function TrainingScreen() {
         setSeatsFull(true);
       else setError(describe(issue, 'Không bắt đầu được phiên.'));
     } finally {
-      setBusy(false);
+      if (isCurrent()) setBusy(false);
     }
   }
 
@@ -444,7 +533,7 @@ export default function TrainingScreen() {
         tone="warning"
         ribbon="Hết suất học viên"
         title="Tòa nhà đã hết suất"
-        body="Tòa nhà đã dùng hết số học viên khác nhau trong kỳ dịch vụ. Bạn chưa thể bắt đầu phiên mới. Hãy liên hệ tổ chức."
+        body="Gói hiện tại đã đủ số tài khoản học viên được cấp suất. Quét lại hoặc đổi máy không tạo thêm suất. Hãy liên hệ tổ chức để kiểm tra quyền học của bạn."
         actions={
           <>
             <Button title="Về tòa nhà" variant="secondary" size="sm" onPress={back} />
@@ -478,7 +567,7 @@ export default function TrainingScreen() {
         title="Chuẩn bị phiên"
         icon={ArrowUpRight}
         loading={busy}
-        disabled={!mode || !canStartNew}
+        disabled={loading || !mode || !canStartNew}
         onPress={() => void prepare()}
       />
     ) : phase.name === 'prepared' && unityBridge.available ? (
@@ -565,7 +654,11 @@ export default function TrainingScreen() {
               />
             ))}
           </View>
-          <Callout tone="info">Chuẩn bị và tải gói chưa tính suất học viên.</Callout>
+          <Callout tone="info">
+            Quét QR, chuẩn bị và tải bài chưa tính suất. Suất được cấp khi bắt đầu học lần đầu trong
+            thời hạn của gói. Học lại hoặc đổi máy với cùng tài khoản và quyền dịch vụ không tính
+            thêm suất.
+          </Callout>
           <Button
             title="Hỏi AI cách hoàn thành bài này"
             icon={Sparkle}
@@ -649,8 +742,8 @@ export default function TrainingScreen() {
           )}
           {Platform.OS === 'android' && (
             <Text variant="small" dim style={{ textAlign: 'center', lineHeight: 18 }}>
-              Nếu bạn cho camera quyền “Chỉ lần này”, Android có thể tự đóng ứng dụng khi đang tải. Hãy chọn “Khi dùng
-              ứng dụng” trong Cài đặt quyền để việc tải không bị ngắt.
+              Nếu bạn cho camera quyền “Chỉ lần này”, Android có thể tự đóng ứng dụng khi đang tải.
+              Hãy chọn “Khi dùng ứng dụng” trong Cài đặt quyền để việc tải không bị ngắt.
             </Text>
           )}
         </>
