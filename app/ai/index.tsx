@@ -106,6 +106,7 @@ export default function AiScreen() {
   const keyRef = useRef<string | null>(null);
   const scroll = useRef<ScrollView>(null);
   const followLatest = useRef(true);
+  const previousOffset = useRef(0);
   const [keyboardVisible, setKeyboardVisible] = useState(() => Keyboard.isVisible());
 
   useEffect(() => {
@@ -195,7 +196,6 @@ export default function AiScreen() {
     try {
       const accepted = await submitAiQuestion(text, aiContext, keyRef.current);
       followLatest.current = true;
-      scrollToLatest();
       replace(accepted);
       if (!preset) setQuestion('');
       keyRef.current = null;
@@ -248,8 +248,11 @@ export default function AiScreen() {
           keyboardShouldPersistTaps="handled"
           scrollEventThrottle={16}
           onScroll={({ nativeEvent: { contentOffset, contentSize, layoutMeasurement } }) => {
-            followLatest.current =
-              contentSize.height - layoutMeasurement.height - contentOffset.y <= 32;
+            // Content growth between scrollToEnd and its event is not a user scroll up.
+            const nearEnd = contentSize.height - layoutMeasurement.height - contentOffset.y <= 32;
+            if (nearEnd) followLatest.current = true;
+            else if (contentOffset.y < previousOffset.current) followLatest.current = false;
+            previousOffset.current = contentOffset.y;
           }}
           onLayout={scrollToLatest}
           onContentSizeChange={scrollToLatest}
