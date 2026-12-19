@@ -68,7 +68,10 @@ function Rich({
       {parts.map((part, index) => (
         <NativeText
           key={index}
-          style={[part.style, part.style.fontWeight === 'bold' && boldFamily ? { fontFamily: boldFamily } : null]}
+          style={[
+            part.style,
+            part.style.fontWeight === 'bold' && boldFamily ? { fontFamily: boldFamily } : null,
+          ]}
           accessibilityRole={part.link ? 'link' : undefined}
           onPress={part.link ? () => void Linking.openURL(part.link!) : undefined}
         >
@@ -168,6 +171,8 @@ export default function LearnPostScreen() {
   const [missing, setMissing] = useState(false);
   const [error, setError] = useState('');
 
+  // Keyed by the account id: a refreshed profile (new object, same person) must not fetch the article again.
+  const accountId = account?.id;
   useEffect(() => {
     if (typeof slug !== 'string') return;
     let active = true;
@@ -176,7 +181,7 @@ export default function LearnPostScreen() {
       .then(async (result) => {
         if (!active) return;
         setPost(result);
-        if (account) {
+        if (accountId) {
           const state = await getBookmark(result.id);
           if (active) setBookmarked(state.bookmarked);
         }
@@ -192,7 +197,7 @@ export default function LearnPostScreen() {
     return () => {
       active = false;
     };
-  }, [slug, account]);
+  }, [slug, accountId]);
 
   async function toggleBookmark() {
     if (!post) return;

@@ -2,6 +2,7 @@ import { Platform } from 'react-native';
 import * as SecureStore from 'expo-secure-store';
 import { File } from 'expo-file-system';
 import { apiClient } from './client';
+import { clearQrCache } from './qr-cache';
 import { ApiError } from './types/common';
 import type { ApiRequestOptions } from './types/common';
 import { completeGoogleTrainee, exchangeFirebaseToken, linkGoogleAccount } from './google.contract';
@@ -152,6 +153,7 @@ async function acceptAuthentication(response: LoginResponse): Promise<Account> {
 
 export async function clearSession(): Promise<void> {
   currentSession = null;
+  clearQrCache();
   await Promise.all([storeDelete(SESSION_KEY), storeDelete(ACCOUNT_KEY)]);
 }
 

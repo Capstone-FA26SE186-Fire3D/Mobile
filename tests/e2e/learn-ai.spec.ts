@@ -107,7 +107,18 @@ test('AI keeps the accepted request and polls it without submitting again', asyn
     route.fulfill({
       status: 200,
       contentType: 'application/json',
-      body: JSON.stringify({ items: [], total: 0, page: 1, pageSize: 20 }),
+      body: JSON.stringify({
+        items: Array.from({ length: 12 }, (_, index) => ({
+          ...request,
+          requestId: `history-${index}`,
+          status: 'Succeeded',
+          input: { text: `Câu hỏi cũ ${index}`, context: null },
+          result: { answer: 'Nội dung hướng dẫn an toàn. '.repeat(8) },
+        })),
+        total: 12,
+        page: 1,
+        pageSize: 20,
+      }),
     }),
   );
   await page.route('**/api/ai/trainee/answer', async (route) => {
@@ -137,8 +148,38 @@ test('AI keeps the accepted request and polls it without submitting again', asyn
   await page.getByRole('button', { name: 'Vào game', exact: true }).click();
   await page.getByRole('tab', { name: 'Bài học' }).click();
   await page.getByRole('button', { name: 'Hỏi AI' }).click();
-  await page.getByRole('textbox', { name: 'Câu hỏi AI' }).fill('Cần làm gì?');
-  await page.getByRole('button', { name: 'Gửi câu hỏi' }).click();
+  const composer = page.getByRole('textbox', { name: 'Câu hỏi AI' });
+  const send = page.getByRole('button', { name: 'Gửi câu hỏi' });
+  const thread = page.getByTestId('ai-thread');
+  const distanceFromBottom = () =>
+    thread.evaluate((element) => element.scrollHeight - element.clientHeight - element.scrollTop);
+  await expect.poll(distanceFromBottom).toBeLessThanOrEqual(32);
+
+  await composer.fill('Cần làm gì?');
+  await composer.press('Enter');
+  await composer.pressSequentially('Tôi đang nhập tiếp');
+  const draft = 'Cần làm gì?\nTôi đang nhập tiếp';
+  await expect(composer).toHaveValue(draft);
+  // A smaller web viewport exercises layout only, not a native IME.
+  await page.setViewportSize({ width: 390, height: 500 });
+  await expect.poll(distanceFromBottom).toBeLessThanOrEqual(32);
+  const composerBox = await composer.boundingBox();
+  const sendBox = await send.boundingBox();
+  expect(composerBox!.y + composerBox!.height).toBeLessThanOrEqual(500);
+  expect(sendBox!.y + sendBox!.height).toBeLessThanOrEqual(500);
+
+  await thread.evaluate((element) => {
+    element.scrollTop = 120;
+  });
+  await expect.poll(() => thread.evaluate((element) => element.scrollTop)).toBe(120);
+  await page.setViewportSize({ width: 390, height: 600 });
+  await expect.poll(() => thread.evaluate((element) => element.scrollTop)).toBe(120);
+  await expect(composer).toHaveValue(draft);
+
+  await composer.fill('Cần làm gì?');
+  await send.click();
+  await expect(composer).toBeFocused();
   await expect(page.getByText('Đi theo lối thoát hiểm.')).toBeVisible({ timeout: 10000 });
+  await expect.poll(distanceFromBottom).toBeLessThanOrEqual(32);
   expect(submits).toBe(1);
 });

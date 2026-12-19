@@ -69,6 +69,11 @@ function errorMessage(payload: unknown, status: number): string {
   return statusMessage(status);
 }
 
+/** How long a JSON API call may take before it counts as a lost connection. */
+export const DEFAULT_TIMEOUT_MS = 15_000;
+/** Calls that send JSON (event sync of up to 500 events, complete, prepare) do more work on the server: give them longer. */
+export const WRITE_TIMEOUT_MS = 30_000;
+
 export const apiClient = {
   async request<T>(path: string, options: ApiRequestOptions = {}): Promise<T> {
     const response = await this.requestWithMeta<T>(path, options);
@@ -92,21 +97,47 @@ export const apiClient = {
     }
 
     const url = buildUrl(path, options.query);
+    // JSON calls give up after a while (a dead connection otherwise spins forever); a raw body is an upload and may
+    // legitimately take longer, so it only gets a timeout when the caller asks for one.
+    const timeoutMs =
+      options.timeoutMs ??
+      (options.body !== undefined ? 0 : hasJsonBody ? WRITE_TIMEOUT_MS : DEFAULT_TIMEOUT_MS);
+    const controller = new AbortController();
+    const cancel = () => controller.abort(options.signal?.reason);
+    if (options.signal?.aborted) cancel();
+    else options.signal?.addEventListener('abort', cancel, { once: true });
+    let timedOut = false;
+    const timer =
+      timeoutMs > 0
+        ? setTimeout(() => {
+            timedOut = true;
+            controller.abort();
+          }, timeoutMs)
+        : null;
     let response: Response;
+    let payload: unknown;
     try {
       response = await fetch(url, {
         body: hasJsonBody ? JSON.stringify(options.json) : options.body,
         headers,
         method: options.method ?? (hasJsonBody || options.body ? 'POST' : 'GET'),
-        signal: options.signal,
+        signal: controller.signal,
       });
+      // The timer also covers the body: headers can arrive and the rest of the answer still stall.
+      payload = await readResponseBody(response);
     } catch (issue) {
+      // A timeout is a lost connection for every screen: same message, same offline handling.
+      if (timedOut) throw new NetworkError(new Error(`Request timed out after ${timeoutMs} ms`));
       // A cancelled request stays an AbortError so callers can tell it from a lost connection.
       if (options.signal?.aborted || (issue instanceof Error && issue.name === 'AbortError'))
         throw issue;
+      // A body that cannot be parsed is the server's fault, not the network's: keep it as it was thrown before.
+      if (issue instanceof SyntaxError) throw issue;
       throw new NetworkError(issue);
+    } finally {
+      if (timer) clearTimeout(timer);
+      options.signal?.removeEventListener('abort', cancel);
     }
-    const payload = await readResponseBody(response);
 
     if (!response.ok) {
       throw new ApiError(

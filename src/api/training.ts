@@ -58,6 +58,24 @@ export type CompleteResponse = {
 };
 
 const continuationKey = (id: string) => `fire3d.continuation.${id}`;
+
+// SecureStore has no compare-and-delete. Serialize all access for one session,
+// including cleanup, while allowing unrelated sessions to proceed independently.
+const continuationOperations = new Map<string, Promise<void>>();
+async function withContinuation<T>(id: string, operation: () => Promise<T>): Promise<T> {
+  const previous = continuationOperations.get(id) ?? Promise.resolve();
+  const result = previous.then(operation);
+  const settled = result.then(
+    () => {},
+    () => {},
+  );
+  continuationOperations.set(id, settled);
+  try {
+    return await result;
+  } finally {
+    if (continuationOperations.get(id) === settled) continuationOperations.delete(id);
+  }
+}
 const sessionPath = (id: string, suffix = '') =>
   `/api/training/sessions/${encodeURIComponent(id)}${suffix ? `/${suffix}` : ''}`;
 
@@ -120,18 +138,37 @@ export async function startTrainingSession(
   prepared: TrainingSession,
   key: string,
   freshKey: () => Promise<string>,
+  isCurrent: () => boolean = () => true,
 ): Promise<StartTrainingResponse> {
+  const assertCurrent = () => assertTrainingRequestCurrent(isCurrent);
   const call = (idempotencyKey: string) =>
     requestWithSession<StartTrainingResponse>(sessionPath(prepared.id, 'start'), {
       method: 'POST',
       headers: { 'Idempotency-Key': idempotencyKey },
     });
+  assertCurrent();
   let response = await call(key);
-  if (!(Date.parse(response.launch?.expiresAt) > Date.now()))
-    response = await call(await freshKey());
+  assertCurrent();
+  if (!(Date.parse(response.launch?.expiresAt) > Date.now())) {
+    const nextKey = await freshKey();
+    assertCurrent();
+    response = await call(nextKey);
+    assertCurrent();
+  }
   assertStartMatchesPrepare(prepared, response);
-  if (Platform.OS !== 'web')
-    await SecureStore.setItemAsync(continuationKey(prepared.id), response.continuation.token);
+  if (Platform.OS !== 'web') {
+    await withContinuation(prepared.id, async () => {
+      assertCurrent();
+      const storageKey = continuationKey(prepared.id);
+      await SecureStore.setItemAsync(storageKey, response.continuation.token);
+      if (!isCurrent()) {
+        if ((await SecureStore.getItemAsync(storageKey)) === response.continuation.token)
+          await SecureStore.deleteItemAsync(storageKey);
+        assertCurrent();
+      }
+    });
+  }
+  assertCurrent();
   return response;
 }
 
@@ -152,9 +189,12 @@ export async function launchStartedSession(
   manifestPath: string,
   resumeFromSequence = 0,
   accountId: string | null = null,
+  isCurrent: () => boolean = () => true,
 ): Promise<void> {
+  assertTrainingRequestCurrent(isCurrent);
   const session = started.session;
   if (unityBridge.available) await assertTrainingPackageReady(session, manifestPath);
+  assertTrainingRequestCurrent(isCurrent);
   await saveLaunch(
     session.id,
     'Training',
@@ -163,6 +203,7 @@ export async function launchStartedSession(
     manifestPath,
     accountId,
   );
+  assertTrainingRequestCurrent(isCurrent);
   await unityBridge.launch({
     protocolVersion: BRIDGE_PROTOCOL_VERSION,
     sessionId: session.id,
@@ -173,6 +214,13 @@ export async function launchStartedSession(
     resumeFromSequence,
     locale: 'vi',
   });
+}
+
+function assertTrainingRequestCurrent(isCurrent: () => boolean): void {
+  if (isCurrent()) return;
+  const stale = new Error('Tài khoản hoặc bài tập đã thay đổi.');
+  stale.name = 'StaleTrainingRequest';
+  throw stale;
 }
 
 /**
@@ -226,7 +274,7 @@ async function syncRequest<T>(
     return await requestWithSession<T>(path, options);
   } catch (issue) {
     if (!(issue instanceof ApiError) || issue.status !== 401 || Platform.OS === 'web') throw issue;
-    const token = await SecureStore.getItemAsync(continuationKey(id));
+    const token = await withContinuation(id, () => SecureStore.getItemAsync(continuationKey(id)));
     if (!token) throw issue;
     return apiClient.request<T>(path, { ...options, accessToken: token });
   }
@@ -246,7 +294,9 @@ export async function renewTrainingContinuation(id: string): Promise<void> {
   );
   if (!continuation?.token) throw new Error('BE không cấp lại continuation token.');
   if (Platform.OS !== 'web')
-    await SecureStore.setItemAsync(continuationKey(id), continuation.token);
+    await withContinuation(id, () =>
+      SecureStore.setItemAsync(continuationKey(id), continuation.token),
+    );
 }
 
 /**
@@ -270,7 +320,10 @@ export async function syncTrainingSession(
     await applyEventReceipt(id, receipt);
     const requeued = await requeueMissingRanges(id, receipt.missingRanges);
     if (
-      receipt.accepted.length + receipt.duplicates.length + receipt.conflicts.length + requeued ===
+      (Array.isArray(receipt.accepted) ? receipt.accepted.length : 0) +
+        (Array.isArray(receipt.duplicates) ? receipt.duplicates.length : 0) +
+        (Array.isArray(receipt.conflicts) ? receipt.conflicts.length : 0) +
+        requeued ===
       0
     ) {
       stalled++;
