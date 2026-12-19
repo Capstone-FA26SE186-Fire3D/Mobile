@@ -106,6 +106,7 @@ export default function AiScreen() {
   const keyRef = useRef<string | null>(null);
   const scroll = useRef<ScrollView>(null);
   const followLatest = useRef(true);
+  const previousOffset = useRef(0);
   const [keyboardVisible, setKeyboardVisible] = useState(() => Keyboard.isVisible());
 
   useEffect(() => {
@@ -126,6 +127,13 @@ export default function AiScreen() {
   function scrollToLatest() {
     if (followLatest.current) scroll.current?.scrollToEnd({ animated: false });
   }
+
+  // A request can replace a row without changing the scroll view's content size.
+  // Follow the committed rows, but leave the viewport alone while reading history.
+  useEffect(() => {
+    const frame = requestAnimationFrame(scrollToLatest);
+    return () => cancelAnimationFrame(frame);
+  }, [requests]);
 
   async function refresh() {
     if (!account) return;
@@ -240,8 +248,11 @@ export default function AiScreen() {
           keyboardShouldPersistTaps="handled"
           scrollEventThrottle={16}
           onScroll={({ nativeEvent: { contentOffset, contentSize, layoutMeasurement } }) => {
-            followLatest.current =
-              contentSize.height - layoutMeasurement.height - contentOffset.y <= 32;
+            // Content growth between scrollToEnd and its event is not a user scroll up.
+            const nearEnd = contentSize.height - layoutMeasurement.height - contentOffset.y <= 32;
+            if (nearEnd) followLatest.current = true;
+            else if (contentOffset.y < previousOffset.current) followLatest.current = false;
+            previousOffset.current = contentOffset.y;
           }}
           onLayout={scrollToLatest}
           onContentSizeChange={scrollToLatest}
