@@ -127,6 +127,13 @@ export default function AiScreen() {
     if (followLatest.current) scroll.current?.scrollToEnd({ animated: false });
   }
 
+  // A request can replace a row without changing the scroll view's content size.
+  // Follow the committed rows, but leave the viewport alone while reading history.
+  useEffect(() => {
+    const frame = requestAnimationFrame(scrollToLatest);
+    return () => cancelAnimationFrame(frame);
+  }, [requests]);
+
   async function refresh() {
     if (!account) return;
     setError('');
@@ -188,6 +195,7 @@ export default function AiScreen() {
     try {
       const accepted = await submitAiQuestion(text, aiContext, keyRef.current);
       followLatest.current = true;
+      scrollToLatest();
       replace(accepted);
       if (!preset) setQuestion('');
       keyRef.current = null;
