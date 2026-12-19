@@ -62,7 +62,10 @@ async function database(): Promise<SQLiteDatabase> {
       CREATE TABLE IF NOT EXISTS session_launches (
         session_id TEXT PRIMARY KEY, kind TEXT NOT NULL, generation INTEGER NOT NULL, expires_at TEXT NOT NULL,
         manifest_path TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending'
-      );`);
+      );
+      CREATE INDEX IF NOT EXISTS unity_events_pending ON unity_events(session_id, sequence) WHERE state='pending';
+      CREATE INDEX IF NOT EXISTS bridge_messages_type_handled ON bridge_messages(type, handled);
+      CREATE INDEX IF NOT EXISTS bridge_messages_session_type ON bridge_messages(session_id, type);`);
     const columns = await db.getAllAsync<{ name: string }>('PRAGMA table_info(bridge_messages)');
     if (!columns.some((column) => column.name === 'received_at'))
       await db.execAsync('ALTER TABLE bridge_messages ADD COLUMN received_at INTEGER');
@@ -266,6 +269,9 @@ export async function pendingEvents(sessionId: string): Promise<UnityEvent[]> {
   return rows.map((row) => JSON.parse(row.json) as UnityEvent);
 }
 
+/** Ids per UPDATE in applyEventReceipt; well under SQLite's 999 bound-parameter limit of older builds. */
+const RECEIPT_CHUNK = 400;
+
 export async function applyEventReceipt(
   sessionId: string,
   receipt: {
@@ -275,14 +281,21 @@ export async function applyEventReceipt(
   },
 ): Promise<void> {
   const db = await database();
+  const acknowledged = [
+    ...(Array.isArray(receipt.accepted) ? receipt.accepted : []),
+    ...(Array.isArray(receipt.duplicates) ? receipt.duplicates : []),
+  ].filter((id): id is string => typeof id === 'string');
   await db.withExclusiveTransactionAsync(async (txn) => {
-    for (const id of [...receipt.accepted, ...receipt.duplicates])
+    // One statement per RECEIPT_CHUNK ids instead of one per event (a full batch was 500 awaited UPDATEs).
+    for (let start = 0; start < acknowledged.length; start += RECEIPT_CHUNK) {
+      const ids = acknowledged.slice(start, start + RECEIPT_CHUNK);
       await txn.runAsync(
-        "UPDATE unity_events SET state='acknowledged' WHERE session_id=? AND event_id=?",
+        `UPDATE unity_events SET state='acknowledged' WHERE session_id=? AND event_id IN (${ids.map(() => '?').join(',')})`,
         sessionId,
-        id,
+        ...ids,
       );
-    for (const conflict of receipt.conflicts)
+    }
+    for (const conflict of Array.isArray(receipt.conflicts) ? receipt.conflicts : [])
       await txn.runAsync(
         "UPDATE unity_events SET state='conflict', conflict_code=? WHERE session_id=? AND event_id=?",
         conflict.code,
@@ -378,7 +391,7 @@ export async function requeueMissingRanges(
   const db = await database();
   let count = 0;
   await db.withExclusiveTransactionAsync(async (txn) => {
-    for (const range of ranges) {
+    for (const range of Array.isArray(ranges) ? ranges : []) {
       if (
         !Number.isSafeInteger(range.from) ||
         !Number.isSafeInteger(range.to) ||

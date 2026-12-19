@@ -14,9 +14,11 @@ import {
 } from 'lucide-react-native';
 import { ApiError } from '@/api';
 import {
-  getQrTrainings,
-  resolveBuildingQr,
+  cachedQrBuilding,
+  loadQrBuilding,
+  QrTrainingsError,
   type BuildingQrResolution,
+  type QrBuilding,
   type Training,
 } from '@/api/qr';
 import {
@@ -58,6 +60,7 @@ import {
 import { isOfflineError, subscribeTrainingRuntime } from '@/features/training/training-runtime';
 import { UNITY_UNAVAILABLE_MESSAGE, unityBridge } from '@/features/training/unity-bridge.native';
 import { useSession } from '@/store/SessionProvider';
+import { createProgressGate } from '@/features/training/progress-throttle';
 import { QR_PROBLEM_TEXT, qrProblemOf, type QrProblem } from '@/features/qr/qr-problems';
 import { isNewerRelease, readDownload, upsertDownload } from '@/features/training/downloads-store';
 import { ModeCard, PrepareSteps, SummaryRows } from '@/features/training/components/PrepareParts';
@@ -158,26 +161,23 @@ function TrainingPreparation({
       setLoading(false);
       return;
     }
-    setLoading(true);
-    setError('');
-    setProblem(null);
-    try {
-      // Always online: a downloaded package never grants access, the QR and the allowed list are checked again.
-      const resolved = await resolveBuildingQr(qr);
-      if (!isCurrent()) return;
+    const accountId = account?.id;
+    let saidRemoved = false;
+    const show = async ({ building: resolved, trainings: list }: QrBuilding) => {
       setBuilding(resolved);
       if (!resolved.hasAccess) {
         setProblem('needs-code');
         return;
       }
-      const list = await getQrTrainings(qr);
-      if (!isCurrent()) return;
       const found = list.find((item) => item.id === trainingId) ?? null;
       setTraining(found);
       setRemoved(!found);
-      if (!found) setError('Bài tập không còn trong danh sách được phép của tòa nhà.');
+      if (!found) {
+        saidRemoved = true;
+        setError('Bài tập không còn trong danh sách được phép của tòa nhà.');
+      } else if (saidRemoved) setError('');
       const saved =
-        found && account ? await readDownload(account.id, found.id).catch(() => null) : null;
+        found && accountId ? await readDownload(accountId, found.id).catch(() => null) : null;
       if (!isCurrent()) return;
       setNewVersion(!!(found && saved && isNewerRelease(saved, found)));
       const allowed = allowedTrainingModes(found?.allowedModes);
@@ -190,8 +190,26 @@ function TrainingPreparation({
               ? allowed[0]
               : null,
       );
-    } catch (issue) {
+    };
+    setLoading(true);
+    setError('');
+    setProblem(null);
+    try {
+      // Coming from the QR screen the answer is seconds old: draw from it now, the check below still runs.
+      const cached = accountId ? cachedQrBuilding(accountId, qr) : null;
+      if (cached?.building.hasAccess) {
+        await show(cached);
+        if (!isCurrent()) return;
+        setLoading(false);
+      }
+      // Always online: a downloaded package never grants access, the QR and the allowed list are checked again.
+      const fresh = await loadQrBuilding(accountId, qr);
       if (!isCurrent()) return;
+      await show(fresh);
+    } catch (raw) {
+      if (!isCurrent()) return;
+      const issue = raw instanceof QrTrainingsError ? raw.cause : raw;
+      if (raw instanceof QrTrainingsError) setBuilding(raw.building);
       const kind = qrProblemOf(issue);
       if (kind) setProblem(kind);
       else setError(describe(issue, 'Không tải được bài tập.'));
@@ -327,6 +345,7 @@ function TrainingPreparation({
     if (abort.current) return;
     const isCurrent = captureScope();
     const controller = new AbortController();
+    const worthDrawing = createProgressGate();
     abort.current = controller;
     setError('');
     setPhase({ name: 'downloading', session, progress: null });
@@ -334,6 +353,7 @@ function TrainingPreparation({
       const manifestPath = await downloadTrainingPackage(session, {
         signal: controller.signal,
         onProgress: (progress) => {
+          if (!worthDrawing(progress)) return;
           if (!isCurrent()) return;
           if (progress.totalBytes > 0) setPackageBytes(progress.totalBytes);
           setPhase({ name: 'downloading', session, progress });
