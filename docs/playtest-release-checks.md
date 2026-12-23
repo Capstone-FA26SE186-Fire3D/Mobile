@@ -21,3 +21,11 @@
 5. So sánh camera, chuyển tầng, cửa, vật cản và đường đi với Unity #179. Thử lại một phiên cũ. Trước phát hành, Học viên không mở được kể cả khi có tệp cache. Sau phát hành trên môi trường thử, dùng QR công trình với tài khoản Học viên đúng quyền. Đối chiếu cùng artifact và hash, tính suất theo Mobile #130, không trộn điểm hoặc sự kiện chạy thử.
 
 Chưa xác nhận thực tế các bước này trên máy chủ và thiết bị. Kết quả kiểm thử giả lập chỉ kiểm tra hành vi của client.
+
+## Hợp đồng BE #259 trên Mobile (#132)
+
+- `package.packageSource` trong trạng thái lượt thử: `ReleasePackage` (gói phát hành đạt QA, dùng lại cho chạy thử của Tổ chức) hoặc `PlaytestPackage` (gói thử riêng, lượt cũ). Thiếu trường thì coi là `PlaytestPackage`. Giá trị lạ bị từ chối (`PACKAGE_SOURCE_UNKNOWN`). Mobile không chọn, không gửi mã gói và không dựng gói.
+- Màn chạy thử hiện thẻ "Gói đang chạy thử": loại gói, mã gói (artifact), lần QA, hash gói, hash manifest, phiên bản kịch bản, runtime. Dùng làm bằng chứng khi so với web, Unity #179 và gói Học viên sau phát hành. Thẻ không chứa URL, mã QR hay token.
+- Gói đã tải và kiểm tra phải trùng gói ghim ngay trước `/start` hoặc "Thử mở lại". Khác thì báo `PLAYTEST_PACKAGE_CHANGED`, bỏ gói đã tải, không gọi BE, không dùng Trial.
+- Grant của `/start` phải cùng loại gói với lượt thử. `/launch-grants` của BE #259 chưa trả `packageSource` (API mặc định `PlaytestPackage`), nên khi cấp lại chỉ đối chiếu artifact và hash. Grant ghi `ReleasePackage` cho lượt `PlaytestPackage` luôn bị từ chối.
+- Thông báo riêng cho `PLAYTEST_PACKAGE_QA_NOT_PASSED`, `PLAYTEST_PACKAGE_STALE`, `PLAYTEST_PACKAGE_MISMATCH`, `PACKAGE_METADATA_MISMATCH`, `PLAYTEST_PACKAGE_REVOKED`, 403 (tài khoản học viên) và 404 (tổ chức khác). Mọi lỗi đều dừng ở lượt thử: Unity chỉ mở với `kind: "Playtest"`, không chuyển sang phiên học.
