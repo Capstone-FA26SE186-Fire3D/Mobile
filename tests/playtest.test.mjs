@@ -300,7 +300,10 @@ test('playtest problems: runtime, entitlement/Trial, grant expired, hash mismatc
     describePlaytestProblem(new Error('File package sai kích thước hoặc SHA-256: a.bundle.'), ''),
     /tải lại gói/,
   );
-  assert.match(describePlaytestProblem({ code: 'RUNTIME_MISMATCH' }, ''), /Bộ mô phỏng trong ứng dụng/);
+  assert.match(
+    describePlaytestProblem({ code: 'RUNTIME_MISMATCH' }, ''),
+    /Bộ mô phỏng trong ứng dụng/,
+  );
 });
 
 test('a grant for another runtime, package or playtest is refused (never plays as 2.0.0)', async () => {
@@ -446,19 +449,28 @@ test('start opens Unity with kind Playtest, the chosen mode and runtime 2.5.0, t
     if (path === '/api/playtests/' + PLAYTEST) return latest;
     throw new Error(`unexpected ${path}`);
   };
-  const attempt = () => launchPlaytest(status({ package: pinned }), 'Guided', ACCOUNT, pkg.manifestPath);
+  const attempt = () =>
+    launchPlaytest(status({ package: pinned }), 'Guided', ACCOUNT, pkg.manifestPath);
   for (const patch of [
-    { actorId: OTHER }, { scenarioVersionId: 'other' }, { artifactId: 'other' },
-    { validationRunId: 'stale' }, { packageHash: hash('f') }, { buildTarget: 'WebGL' },
-    { generation: 2 }, { protocolVersion: undefined },
+    { actorId: OTHER },
+    { scenarioVersionId: 'other' },
+    { artifactId: 'other' },
+    { validationRunId: 'stale' },
+    { packageHash: hash('f') },
+    { buildTarget: 'WebGL' },
+    { generation: 2 },
+    { protocolVersion: undefined },
   ]) {
     reply = { ...issued, ...patch };
     await assert.rejects(attempt());
   }
   reply = issued;
   for (const patch of [
-    { launchSession: false }, { status: 'Running' }, { revisionId: 'foreign' },
-    { grant: { ...fresh.grant, generation: 3 } }, { package: { ...pinned, artifactId: 'new' } },
+    { launchSession: false },
+    { status: 'Running' },
+    { revisionId: 'foreign' },
+    { grant: { ...fresh.grant, generation: 3 } },
+    { package: { ...pinned, artifactId: 'new' } },
   ]) {
     latest = { ...fresh, ...patch };
     await assert.rejects(attempt());
@@ -758,7 +770,11 @@ test('callbacks ingested outside the pump still reach the runtime listener (Laun
     // reconcile ingests on its own; before, these were acknowledged without any screen seeing them.
     await reconcileUnityLaunched('trainee-1');
     assert.deepEqual(seen, ['Launched', 'Exited']);
-    assert.deepEqual(await queue.ingestUnityCallbacks(), [], 'acknowledged once, not delivered twice');
+    assert.deepEqual(
+      await queue.ingestUnityCallbacks(),
+      [],
+      'acknowledged once, not delivered twice',
+    );
   } finally {
     queue.setIngestListener(null);
   }
@@ -865,7 +881,118 @@ test('handoff retry stays on redeem, returns the existing playtest and surfaces 
   assert.equal((await redeemPlaytestHandoff(code)).id, PLAYTEST);
   for (const reason of ['USED', 'INVALID', 'ISSUER_INVALID', 'EXPIRED', 'REVOKED']) {
     const denied = problem(reason === 'INVALID' ? 404 : 409, 'PLAYTEST_HANDOFF_' + reason);
-    globalThis.__be = async () => { throw denied; };
+    globalThis.__be = async () => {
+      throw denied;
+    };
     await assert.rejects(redeemPlaytestHandoff(code), (e) => e === denied);
   }
+});
+
+// Mobile#132 / BE#259: the organization trial of the QA-passed ReleasePackage uses the same flow, always as a Playtest.
+test('ReleasePackage trial: opens Unity as Playtest, never Training; a changed package stops before BE and Trial', async () => {
+  const { launchPlaytest } = await import('../src/api/playtest.ts');
+  const { playtestEvidence } = await import('../src/features/playtest/playtest-flow.ts');
+  const queue = await import('../src/features/training/event-queue.native.ts');
+  native.launches = [];
+  globalThis.__fs.reset();
+  const pkg = buildPackage({
+    releaseId: '44444444-4444-4444-8444-444444444444',
+    buildingId: '33333333-3333-4333-8333-333333333333',
+    revisionId: 'rev-1',
+  });
+  pkg.seed(globalThis.__fs);
+  const RELEASE_PLAYTEST = '13213213-2132-4132-8132-132132132132';
+  const pinned = {
+    ...pinFields,
+    artifactId: 'release-artifact',
+    packageHash: hash('a'),
+    manifestHash: pkg.manifestHash,
+    packageSource: 'ReleasePackage',
+  };
+  const created = status({ id: RELEASE_PLAYTEST, package: pinned });
+  const verified = playtestEvidence(created);
+  assert.equal(verified.packageSource, 'ReleasePackage');
+  assert.equal(verified.artifactId, 'release-artifact');
+  assert.equal(verified.packageHash, hash('a'));
+  const issued = grant({
+    playtestId: RELEASE_PLAYTEST,
+    manifestHash: pkg.manifestHash,
+    artifactId: 'release-artifact',
+    packageSource: 'ReleasePackage',
+  });
+  const latest = {
+    ...created,
+    status: 'Launching',
+    grant: { generation: issued.generation, expiresAt: issued.expiresAt },
+    runtimeVersion: issued.runtimeVersion,
+  };
+  const paths = [];
+  let startReply = issued;
+  globalThis.__be = async (path) => {
+    paths.push(path);
+    if (path.endsWith('/start')) {
+      if (startReply instanceof Error) throw startReply;
+      return startReply;
+    }
+    if (path === '/api/playtests/' + RELEASE_PLAYTEST) return latest;
+    throw new Error(`unexpected ${path}`);
+  };
+
+  // Changed package between verification and start (rebuild/release): refused before any BE call.
+  const rebuilt = status({
+    id: RELEASE_PLAYTEST,
+    package: { ...pinned, artifactId: 'rebuilt', packageHash: hash('d') },
+  });
+  await assert.rejects(
+    launchPlaytest(rebuilt, 'Guided', ACCOUNT, pkg.manifestPath, verified),
+    (issue) => issue.code === 'PLAYTEST_PACKAGE_CHANGED',
+  );
+  const legacy = status({
+    id: RELEASE_PLAYTEST,
+    package: { ...pinned, packageSource: 'PlaytestPackage' },
+  });
+  await assert.rejects(
+    launchPlaytest(legacy, 'Guided', ACCOUNT, pkg.manifestPath, verified),
+    (issue) => issue.code === 'PLAYTEST_PACKAGE_CHANGED',
+  );
+  assert.deepEqual(paths, []);
+
+  // BE refusals at /start: no grant, no Unity, no launch row, no fallback to a learner session.
+  for (const code of [
+    'PLAYTEST_PACKAGE_STALE',
+    'PLAYTEST_PACKAGE_QA_NOT_PASSED',
+    'PLAYTEST_PACKAGE_REVOKED',
+    'PLAYTEST_PACKAGE_MISMATCH',
+    'RUNTIME_INCOMPATIBLE',
+    'PLAYTEST_ENTITLEMENT_REQUIRED',
+  ]) {
+    startReply = problem(409, code);
+    await assert.rejects(
+      launchPlaytest(created, 'Guided', ACCOUNT, pkg.manifestPath, verified),
+      (issue) => issue === startReply,
+    );
+  }
+  // A /start grant that names the legacy build for a ReleasePackage pin is refused.
+  startReply = grant({ ...issued, packageSource: 'PlaytestPackage' });
+  await assert.rejects(
+    launchPlaytest(created, 'Guided', ACCOUNT, pkg.manifestPath, verified),
+    /loại gói/,
+  );
+  assert.ok(
+    paths.every((path) => path.startsWith('/api/playtests/')),
+    paths.join(),
+  );
+  assert.equal(native.launches.length, 0);
+  assert.equal(await queue.getLaunch(RELEASE_PLAYTEST), null);
+
+  startReply = issued;
+  await launchPlaytest(created, 'Guided', ACCOUNT, pkg.manifestPath, verified);
+  assert.equal(native.launches.length, 1);
+  assert.equal(native.launches[0].kind, 'Playtest');
+  assert.equal(native.launches[0].sessionId, RELEASE_PLAYTEST);
+  assert.equal((await queue.getLaunch(RELEASE_PLAYTEST)).kind, 'Playtest');
+  assert.ok(
+    paths.every((path) => path.startsWith('/api/playtests/')),
+    paths.join(),
+  );
 });
