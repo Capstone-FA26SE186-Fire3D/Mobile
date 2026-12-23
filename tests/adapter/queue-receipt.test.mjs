@@ -51,3 +51,19 @@ test('invalid later missing range rolls back earlier requeue', async (t) => {
   );
   assert.equal((await queue.pendingEvents('s1')).length, 0);
 });
+test('a receipt larger than one statement chunk acknowledges every id and ignores non-string ids', async (t) => {
+  await queueFixture(t);
+  await events('s1', 501);
+  await events('s2', 2);
+  const first = await queue.pendingEvents('s1');
+  await queue.applyEventReceipt('s1', {
+    accepted: [...first.slice(0, 450).map((e) => e.eventId), null, 7],
+    duplicates: first.slice(450).map((e) => e.eventId),
+    conflicts: [],
+  });
+  assert.deepEqual(
+    (await queue.pendingEvents('s1')).map((e) => e.sequence),
+    [501],
+  );
+  assert.equal((await queue.pendingEvents('s2')).length, 2);
+});

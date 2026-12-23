@@ -13,6 +13,8 @@ export type ApiRequestOptions = {
   method?: ApiHttpMethod;
   query?: ApiQueryParams;
   signal?: AbortSignal;
+  /** Milliseconds before the call fails as a NetworkError: 15 s by default for JSON calls, none for a raw body; 0 disables. */
+  timeoutMs?: number;
 };
 
 export const NETWORK_MESSAGE = 'Không kết nối được máy chủ FET3D. Kiểm tra mạng rồi bấm Thử lại.';

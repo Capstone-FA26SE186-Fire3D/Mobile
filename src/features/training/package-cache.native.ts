@@ -278,6 +278,9 @@ async function promote(from: File, to: File, size: number, digest: string, path:
     if (carried) {
       store.delete(fromUri);
       store.set(to.uri, carried);
+      // Persist the new location: the saved memo still named the staging file, which no longer exists, so the next
+      // cold start dropped the entry and hashed this file again.
+      saveMemo();
     }
   } catch {
     try {

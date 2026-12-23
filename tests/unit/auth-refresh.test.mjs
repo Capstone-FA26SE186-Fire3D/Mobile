@@ -61,3 +61,35 @@ for (const status of [400, 401, 403])
     assert.equal(await getItemAsync('fire3d.auth.session.v1'), null);
     assert.equal(await getItemAsync('fire3d.auth.account.v1'), null);
   });
+
+for (const delayed of ['401', 'refresh']) {
+  test('a different login stops a pending playtest at ' + delayed, async (t) => {
+    const auth = await authFixture(t);
+    const entered = deferred();
+    const release = deferred();
+    let logins = 0;
+    const calls = mockFetch(t, async (call) => {
+      if (call.url.pathname.endsWith('/login')) {
+        logins++;
+        return json(200, session({ accessToken: 'login-' + logins }));
+      }
+      if (call.url.pathname.endsWith('/me')) return json(200, session().user);
+      const refresh = call.url.pathname.endsWith('/refresh');
+      if (refresh === (delayed === 'refresh')) {
+        entered.resolve();
+        await release.promise;
+      }
+      return refresh ? json(200, session({ accessToken: 'obsolete' })) : json(401, {});
+    });
+    await auth.loginWithPassword('a', 'b');
+    const pending = auth.requestWithSession('/api/playtests/p/complete');
+    await entered.promise;
+    await auth.clearSession();
+    await auth.loginWithPassword('a', 'b');
+    release.resolve();
+    await assert.rejects(pending, /đã thay đổi/);
+    await auth.getCurrentAccount();
+    assert.equal(calls.at(-1).headers.get('authorization'), 'Bearer login-2');
+    assert.equal(calls.filter((call) => call.url.pathname.endsWith('/complete')).length, 1);
+  });
+}

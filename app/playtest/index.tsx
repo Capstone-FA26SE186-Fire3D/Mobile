@@ -77,6 +77,13 @@ const RECOVERY_LABELS: Record<string, string> = {
 type Download = { progress: PackageProgress | null } | null;
 
 export default function PlaytestScreen() {
+  const { account } = useSession();
+  const { id } = useLocalSearchParams<{ id?: string }>();
+  // Discard cached UI and abort in-flight preparation on account or route change.
+  return <PlaytestSession key={JSON.stringify([account?.id, id])} />;
+}
+
+function PlaytestSession() {
   const { id } = useLocalSearchParams<{ id?: string }>();
   const { account, signOut } = useSession();
   const [playtestId, setPlaytestId] = useState<string | null>(typeof id === 'string' ? id : null);

@@ -42,3 +42,34 @@ test('available storage becoming zero stops new downloads without deleting verif
   assert.equal(fs.downloadLog.length, 0);
   assert.ok(fs.files.has(pkg.folder(false) + '/floors/L1.bundle'));
 });
+
+test('playtest and published release share bytes only on a verified matching cache key', async (t) => {
+  const { cachedPlaytestPackage, playtestPin } = await import('../../src/api/playtest.ts');
+  const fs = globalThis.__fs;
+  fs.reset();
+  t.after(() => fs.reset());
+  const pkg = buildPackage({ revisionId: 'rev-7' });
+  pkg.seed(fs);
+  const status = {
+    id: 'p',
+    buildingId: pkg.pin.buildingId,
+    revisionId: pkg.pin.revisionId,
+    scenarioVersionId: '44444444-4444-4444-8444-444444444444',
+    launchSession: true,
+    package: {
+      artifactId: 'artifact',
+      validationRunId: 'qa',
+      buildTarget: 'Android',
+      protocolVersion: '1',
+      manifestSchemaVersion: '1',
+      manifestHash: pkg.manifestHash,
+      packageHash: 'b'.repeat(64),
+    },
+  };
+  assert.equal(await cache.cachedPackagePath(playtestPin(status)), null);
+  status.scenarioVersionId = pkg.pin.releaseId;
+  assert.equal(await cache.cachedPackagePath(playtestPin(status)), pkg.manifestPath);
+  assert.equal(await cachedPlaytestPackage({ ...status, launchSession: false }), null);
+  assert.throws(() => playtestPin({ ...status, package: { ...status.package, artifactId: '' } }));
+  assert.equal(fs.downloadLog.length, 0);
+});

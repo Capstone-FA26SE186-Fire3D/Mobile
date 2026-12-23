@@ -193,12 +193,15 @@ async function pumpOnce(): Promise<boolean> {
   }
   // Routed by kind; each session is tried on its own so one failing session never blocks another's queue.
   for (const row of rows) {
+    if (current !== owner) break;
     try {
       if (row.kind === 'Playtest') {
+        // BE accepts playtest events only after the launch acknowledgement.
+        if (row.launch_state !== 'launched') continue;
         if (needsSync(row)) {
-          const result = await syncPlaytest(row.session_id);
+          const result = await syncPlaytest(row.session_id, current.accountId);
           emit({ kind: 'playtest-synced', playtestId: row.session_id, result });
-        } else if (row.launch_state === 'launched' && row.completion_state == null)
+        } else if (row.completion_state == null)
           await heartbeat(row.session_id, heartbeatPlaytest);
       } else if (needsSync(row)) {
         const response = await syncTrainingSession(row.session_id, current.accountId);

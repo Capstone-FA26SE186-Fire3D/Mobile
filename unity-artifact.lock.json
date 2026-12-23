@@ -1,14 +1,14 @@
 {
-  "version": "2.5.0-202611180802-portable.1",
+  "version": "2.5.0-202611300432-portable.1",
   "s3Uri": "",
-  "sha256": "669249b3328b1391b9ab2d9f8eaba288886f4e91e76d5f7a8675b16bfbc9cbc2",
+  "sha256": "b4013b6d605986f6ac7cd0772cf63c3cb1c7d85eab4e78fde98d83e2cb8a6428",
   "githubRelease": {
     "repository": "Capstone-FA26SE186-Fire3D/Mobile",
-    "tag": "unity-runtime-2.5.0-202611180802-portable.1",
-    "asset": "fet3d-unityLibrary-2.5.0-202611180802-portable.1.zip"
+    "tag": "unity-runtime-2.5.0-202611300432-portable.1",
+    "asset": "fet3d-unityLibrary-2.5.0-202611300432-portable.1.zip"
   },
   "sourceExport": {
-    "version": "2.5.0-202611180802",
-    "sha256": "813861bd0cfe68e8271d034dec21c565ab8b2a31a4e9ec024768b0d23a0175be"
+    "version": "2.5.0-202611300432",
+    "sha256": "8a176ab3a045d95bb3eba373fe15dc282823e9e21d2ff20d1d91721d7c301002"
   }
 }

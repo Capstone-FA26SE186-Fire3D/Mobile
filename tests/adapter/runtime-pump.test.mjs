@@ -60,3 +60,36 @@ test('failed session leaves its data while another session syncs; bad listener i
   assert.ok(observed.some((e) => e.kind === 'sync-failed' && e.sessionId === 'bad'));
   assert.ok(observed.some((e) => e.kind === 'synced' && e.sessionId === 'good'));
 });
+
+test('a lost launch acknowledgement holds playtest events until the same generation is accepted', async (t) => {
+  await queueFixture(t);
+  await launch('play', 'Playtest');
+  native.push({ type: 'Launched', sessionId: 'play', payload: {} });
+  await events('play');
+  let offline = true;
+  const calls = mockBackend(t, async (path, { json }) => {
+    if (path.endsWith('/launched')) {
+      assert.equal(json.generation, 1);
+      if (offline) throw new Error('network lost');
+      return { status: 'Running' };
+    }
+    if (path.endsWith('/heartbeat')) return {};
+    assert.match(path, /events:batch$/);
+    return {
+      accepted: json.events.map((e) => e.eventId),
+      duplicates: [],
+      conflicts: [],
+      missingRanges: [],
+    };
+  });
+  const stop = runtime.startTrainingRuntime({ accountId: 'owner', role: 'OrganizationUser' });
+  t.after(stop);
+  await runtime.pumpTrainingRuntime();
+  assert.ok(calls.length && calls.every((c) => c.path.endsWith('/launched')));
+  assert.equal((await queue.pendingEvents('play')).length, 1);
+  offline = false;
+  await runtime.pumpTrainingRuntime();
+  assert.equal((await queue.getLaunch('play')).state, 'launched');
+  assert.equal((await queue.pendingEvents('play')).length, 0);
+  assert.equal(calls.filter((c) => c.path.endsWith('/events:batch')).length, 1);
+});
