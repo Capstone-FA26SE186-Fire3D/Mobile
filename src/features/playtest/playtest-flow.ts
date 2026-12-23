@@ -4,10 +4,27 @@
  * No React Native imports: unit-tested with `node --test`; the API module injects the HTTP calls and the key storage.
  */
 import { ApiError, NetworkError } from '../../api/types/common.ts';
-import { APP_RUNTIME_VERSION, BRIDGE_PROTOCOL_VERSION } from '../training/runtime-version.ts';
+import { isSha256 } from '../training/package-contract.ts';
+import {
+  APP_RUNTIME_VERSION,
+  BRIDGE_PROTOCOL_VERSION,
+  MANIFEST_SCHEMA_VERSION,
+} from '../training/runtime-version.ts';
 import { TRAINING_MODES, type TrainingMode } from '../training/session-contract.ts';
 
 export type PlaytestState = 'Created' | 'Launching' | 'Running' | 'Completed' | 'Cancelled';
+
+// BE PlaytestPackageView and PlaytestLaunch share these fields, regardless of the
+// original worker job kind. A published release ID is neither required nor implied.
+type PlaytestPackage = {
+  artifactId: string;
+  validationRunId: string;
+  packageHash: string;
+  manifestHash: string;
+  buildTarget: string;
+  protocolVersion: string;
+  manifestSchemaVersion: string;
+};
 
 export type PlaytestStatus = {
   id: string;
@@ -16,7 +33,7 @@ export type PlaytestStatus = {
   scenarioVersionId: string;
   status: PlaytestState;
   runtimeVersion: string | null;
-  package: { packageHash: string; manifestHash: string; buildTarget: string };
+  package: PlaytestPackage;
   grant: { generation: number; issuedAt?: string; expiresAt: string } | null;
   launchedAt?: string | null;
   acknowledgedSequence: number;
@@ -27,12 +44,11 @@ export type PlaytestStatus = {
 };
 
 /** POST /start and POST /launch-grants (BE PlaytestLaunch). */
-export type PlaytestLaunch = {
+export type PlaytestLaunch = PlaytestPackage & {
   playtestId: string;
-  packageHash: string;
-  manifestHash: string;
+  scenarioVersionId: string;
+  actorId: string;
   runtimeVersion: string;
-  protocolVersion?: string;
   issuedAt?: string;
   expiresAt: string;
   generation: number;
@@ -96,6 +112,39 @@ export function playtestStep(
   return local.unityAlive ? { name: 'back-to-unity' } : { name: 'running-elsewhere' };
 }
 
+export function assertPlaytestPackage(status: PlaytestStatus): void {
+  const pkg = status.package;
+  if (
+    !status.id || !status.scenarioVersionId || !status.revisionId || !status.buildingId ||
+    !pkg?.artifactId || !pkg.validationRunId || !isSha256(pkg.packageHash) ||
+    !isSha256(pkg.manifestHash) || pkg.buildTarget !== 'Android' ||
+    pkg.protocolVersion !== BRIDGE_PROTOCOL_VERSION ||
+    pkg.manifestSchemaVersion !== MANIFEST_SCHEMA_VERSION ||
+    (status.runtimeVersion != null && status.runtimeVersion !== APP_RUNTIME_VERSION)
+  )
+    throw new Error('Máy chủ chưa xác nhận đầy đủ gói Android và kết quả kiểm tra.');
+}
+
+/** Compare both responses with the same short-lived launch grant before persisting it. */
+export function assertCurrentLaunch(
+  original: PlaytestStatus,
+  latest: PlaytestStatus,
+  grant: PlaytestLaunch,
+  accountId: string,
+): void {
+  assertPlaytestPackage(latest);
+  if (
+    latest.status !== 'Launching' || !latest.launchSession ||
+    (original.boundToMobile && !latest.boundToMobile) ||
+    latest.id !== original.id || latest.buildingId !== original.buildingId ||
+    latest.revisionId !== original.revisionId || latest.runtimeVersion !== grant.runtimeVersion ||
+    grant.actorId !== accountId || latest.grant?.generation !== grant.generation ||
+    Date.parse(latest.grant.expiresAt) !== Date.parse(grant.expiresAt)
+  )
+    throw new Error('Quyền mở lượt chạy thử đã thay đổi. Hãy tải lại trạng thái.');
+  assertPlaytestGrant(grant, latest);
+}
+
 /** A grant Mobile may hand to Unity: this playtest, the verified manifest, this app's runtime, not expired. */
 export function assertPlaytestGrant(
   grant: PlaytestLaunch | null | undefined,
@@ -104,15 +153,33 @@ export function assertPlaytestGrant(
 ): PlaytestLaunch {
   if (!grant?.launchGrant || grant.playtestId !== status.id)
     throw new Error('BE trả grant playtest không thuộc playtest này.');
-  if (grant.manifestHash !== status.package.manifestHash)
+  if (
+    !status.launchSession || !grant.artifactId || !grant.validationRunId ||
+    !grant.scenarioVersionId || grant.scenarioVersionId !== status.scenarioVersionId ||
+    grant.artifactId !== status.package.artifactId ||
+    grant.validationRunId !== status.package.validationRunId ||
+    grant.buildTarget !== 'Android' || status.package.buildTarget !== grant.buildTarget ||
+    grant.manifestSchemaVersion !== MANIFEST_SCHEMA_VERSION ||
+    status.package.manifestSchemaVersion !== grant.manifestSchemaVersion ||
+    !isSha256(grant.manifestHash) || !isSha256(grant.packageHash) ||
+    grant.packageHash !== status.package.packageHash ||
+    grant.manifestHash !== status.package.manifestHash
+  )
     throw new Error('Grant playtest không khớp package đã tải và kiểm tra SHA-256.');
   if (grant.runtimeVersion !== APP_RUNTIME_VERSION)
     throw new Error(
       `Grant cấp cho runtime ${grant.runtimeVersion}, ứng dụng có runtime ${APP_RUNTIME_VERSION}.`,
     );
-  if (grant.protocolVersion != null && grant.protocolVersion !== BRIDGE_PROTOCOL_VERSION)
+  if (
+    grant.protocolVersion !== BRIDGE_PROTOCOL_VERSION ||
+    grant.protocolVersion !== status.package.protocolVersion
+  )
     throw new Error(`Grant cấp cho protocol ${grant.protocolVersion}.`);
-  if (!Number.isSafeInteger(grant.generation) || grant.generation < 1)
+  if (
+    !Number.isSafeInteger(grant.generation) ||
+    grant.generation < 1 ||
+    (status.grant && grant.generation < status.grant.generation)
+  )
     throw new Error('Grant playtest thiếu thế hệ (generation).');
   if (!(Date.parse(grant.expiresAt) > now))
     throw new GrantExpiredError('Grant mở Unity đã hết hạn trước khi mở màn chơi.');

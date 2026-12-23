@@ -56,6 +56,15 @@ const native = {
 };
 globalThis.__unityNative = native;
 
+// Both existing PlaytestPackage sessions and new ReleasePackage sessions expose this same pin.
+const pinFields = {
+  artifactId: 'artifact-1',
+  validationRunId: 'qa-1',
+  protocolVersion: '1',
+  manifestSchemaVersion: '1',
+  buildTarget: 'Android',
+};
+
 function status(overrides = {}) {
   return {
     id: PLAYTEST,
@@ -64,7 +73,7 @@ function status(overrides = {}) {
     scenarioVersionId: '44444444-4444-4444-8444-444444444444',
     status: 'Created',
     runtimeVersion: null,
-    package: { packageHash: hash('a'), manifestHash: hash('b'), buildTarget: 'Android' },
+    package: { ...pinFields, packageHash: hash('a'), manifestHash: hash('b') },
     grant: null,
     acknowledgedSequence: 0,
     boundToMobile: true,
@@ -77,6 +86,9 @@ function status(overrides = {}) {
 
 function grant(overrides = {}) {
   return {
+    ...pinFields,
+    actorId: ACCOUNT,
+    scenarioVersionId: status().scenarioVersionId,
     playtestId: PLAYTEST,
     packageHash: hash('a'),
     manifestHash: hash('b'),
@@ -419,11 +431,41 @@ test('start opens Unity with kind Playtest, the chosen mode and runtime 2.5.0, t
     revisionId: 'rev-1',
   });
   pkg.seed(globalThis.__fs);
-  const pinned = { packageHash: hash('a'), manifestHash: pkg.manifestHash, buildTarget: 'Android' };
+  const pinned = { ...pinFields, packageHash: hash('a'), manifestHash: pkg.manifestHash };
+  const issued = grant({ manifestHash: pkg.manifestHash });
+  const fresh = status({
+    package: pinned,
+    status: 'Launching',
+    grant: { generation: issued.generation, expiresAt: issued.expiresAt },
+    runtimeVersion: issued.runtimeVersion,
+  });
+  let reply = issued;
+  let latest = fresh;
   globalThis.__be = async (path) => {
-    if (path.endsWith('/start')) return grant({ manifestHash: pkg.manifestHash });
+    if (path.endsWith('/start')) return reply;
+    if (path === '/api/playtests/' + PLAYTEST) return latest;
     throw new Error(`unexpected ${path}`);
   };
+  const attempt = () => launchPlaytest(status({ package: pinned }), 'Guided', ACCOUNT, pkg.manifestPath);
+  for (const patch of [
+    { actorId: OTHER }, { scenarioVersionId: 'other' }, { artifactId: 'other' },
+    { validationRunId: 'stale' }, { packageHash: hash('f') }, { buildTarget: 'WebGL' },
+    { generation: 2 }, { protocolVersion: undefined },
+  ]) {
+    reply = { ...issued, ...patch };
+    await assert.rejects(attempt());
+  }
+  reply = issued;
+  for (const patch of [
+    { launchSession: false }, { status: 'Running' }, { revisionId: 'foreign' },
+    { grant: { ...fresh.grant, generation: 3 } }, { package: { ...pinned, artifactId: 'new' } },
+  ]) {
+    latest = { ...fresh, ...patch };
+    await assert.rejects(attempt());
+  }
+  assert.equal(await queue.getLaunch(PLAYTEST), null);
+  assert.equal(native.launches.length, 0);
+  latest = fresh;
   await launchPlaytest(status({ package: pinned }), 'Guided', ACCOUNT, pkg.manifestPath);
   assert.deepEqual(native.launches, [
     {
@@ -490,6 +532,7 @@ test('Launched: confirmed with the grant generation; stale grant stops the play 
   assert.deepEqual(confirmed, [{ generation: 1 }]);
   assert.equal((await queue.getLaunch(PLAYTEST)).state, 'launched');
   const stale = await queue.getLaunch(PLAYTEST_2);
+  assert.equal(stale.state, 'pending');
   assert.equal(stale.sync_state, 'recovery');
   assert.equal(stale.recovery_code, 'PLAYTEST_GRANT_STALE');
   assert.deepEqual(native.aborts, [JSON.stringify({ reason: 'LaunchGrantExpired' })]);
@@ -768,4 +811,61 @@ test('a started launch Unity died in ends as Abandoned; old UNITY_GONE rows are 
   assert.equal(retired.sync_state, 'recovery');
   assert.equal(retired.recovery_code, 'ABANDONED_REFUSED');
   assert.equal(await queue.reviveGoneLaunches('trainee-9', false), 0);
+});
+
+test('prepare refresh refuses changed files or login before downloading or starting', async (t) => {
+  const { preparePlaytestPackage } = await import('../src/api/playtest.ts');
+  const fs = globalThis.__fs;
+  fs.reset();
+  t.after(() => {
+    delete globalThis.__testLogin;
+    fs.reset();
+  });
+  const pkg = buildPackage({
+    releaseId: status().scenarioVersionId,
+    buildingId: status().buildingId,
+    revisionId: status().revisionId,
+  });
+  pkg.serve(fs);
+  const pinned = status({ package: { ...status().package, manifestHash: pkg.manifestHash } });
+  const plan = pkg.plan();
+  const download = {
+    schemaVersion: 'fet3d.package/1',
+    manifest: plan.manifest,
+    files: Object.entries(plan.files).map(([path, file]) => ({ path, ...file })),
+    expiresAt: future(),
+  };
+  let reads = 0;
+  globalThis.__be = async (path) => {
+    assert.equal(path, '/api/playtests/' + PLAYTEST + '/package');
+    if (++reads === 1) return { ...download, expiresAt: new Date(Date.now() + 5000).toISOString() };
+    return { ...download, files: download.files.map((file) => ({ ...file, sha256: hash('c') })) };
+  };
+  await assert.rejects(preparePlaytestPackage(pinned), /đã thay đổi/);
+  assert.equal(reads, 2);
+  globalThis.__be = async () => {
+    globalThis.__testLogin = 'changed';
+    return download;
+  };
+  await assert.rejects(preparePlaytestPackage(pinned), /login changed/);
+  assert.equal(fs.downloadLog.length, 0);
+});
+
+test('handoff retry stays on redeem, returns the existing playtest and surfaces BE denials', async () => {
+  const { redeemPlaytestHandoff } = await import('../src/api/playtest.ts');
+  const code = 't'.repeat(43);
+  let requests = 0;
+  globalThis.__be = async (path, options) => {
+    assert.equal(path, '/api/playtests/handoffs/redeem');
+    assert.deepEqual(options.json, { code });
+    if (++requests === 1) throw new Error('network lost');
+    return status();
+  };
+  await assert.rejects(redeemPlaytestHandoff(code), /network/);
+  assert.equal((await redeemPlaytestHandoff(code)).id, PLAYTEST);
+  for (const reason of ['USED', 'INVALID', 'ISSUER_INVALID', 'EXPIRED', 'REVOKED']) {
+    const denied = problem(reason === 'INVALID' ? 404 : 409, 'PLAYTEST_HANDOFF_' + reason);
+    globalThis.__be = async () => { throw denied; };
+    await assert.rejects(redeemPlaytestHandoff(code), (e) => e === denied);
+  }
 });

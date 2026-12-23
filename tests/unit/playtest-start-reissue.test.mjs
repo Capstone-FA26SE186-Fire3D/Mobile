@@ -7,15 +7,28 @@ import {
 } from '../../src/features/playtest/playtest-flow.ts';
 import storage, { control } from '../support/fakes/async-storage.mjs';
 import { ApiError } from '../../src/api/types/common.ts';
+const pinned = {
+  artifactId: 'artifact',
+  validationRunId: 'qa',
+  manifestHash: 'b'.repeat(64),
+  packageHash: 'a'.repeat(64),
+  buildTarget: 'Android',
+  protocolVersion: '1',
+  manifestSchemaVersion: '1',
+};
 const status = {
   id: 'p',
   status: 'Launching',
-  package: { manifestHash: 'hash' },
+  package: pinned,
+  scenarioVersionId: 'version',
+  launchSession: true,
   recovery: { canReissueGrant: true },
 };
 const grant = {
   playtestId: 'p',
-  manifestHash: 'hash',
+  ...pinned,
+  scenarioVersionId: 'version',
+  actorId: 'a',
   runtimeVersion: '2.5.0',
   protocolVersion: '1',
   generation: 2,
@@ -27,6 +40,11 @@ test.afterEach(() => control.reset());
 test('invalid generation, protocol, runtime, manifest and session cannot reach Unity', () => {
   for (const patch of [
     { generation: 0 },
+    { artifactId: undefined },
+    { validationRunId: 'different' },
+    { packageHash: 'c'.repeat(64) },
+    { scenarioVersionId: undefined },
+    { buildTarget: 'iOS' },
     { generation: 1.5 },
     { protocolVersion: '2' },
     { runtimeVersion: 'old' },
