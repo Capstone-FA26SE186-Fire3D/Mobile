@@ -34,9 +34,12 @@ import { StateView } from '@/components/ui/StateScreen';
 import { Text } from '@/components/ui/Text';
 import {
   describePlaytestProblem,
+  playtestEvidence,
+  PlaytestPackageError,
   playtestStep,
   problemCode,
   selectPlaytestModes,
+  type PlaytestEvidence,
 } from '@/features/playtest/playtest-flow';
 import { readRecentPlaytest } from '@/features/playtest/recent-playtest';
 import { parseHandoffCode } from '@/features/qr/qr-token';
@@ -239,9 +242,13 @@ function PlaytestSession() {
       // Status right before: the Web or another device may have changed it since this screen loaded.
       const current = await getPlaytest(playtestId);
       setStatus(current);
-      await launchPlaytest(current, mode, account.id, prepared.manifestPath);
+      await launchPlaytest(current, mode, account.id, prepared.manifestPath, prepared.evidence);
     } catch (issue) {
-      if (issue instanceof PackageNotReady) {
+      if (issue instanceof PlaytestPackageError && issue.code === 'PLAYTEST_PACKAGE_CHANGED') {
+        // The verified files belong to another pin: verify again before any start.
+        setPrepared(null);
+        setError(describePlaytestProblem(issue, 'Gói chạy thử đã đổi.'));
+      } else if (issue instanceof PackageNotReady) {
         // Back to "Chuẩn bị": downloading again resumes from the files that still match.
         setPrepared(null);
         setError(issue.message);
@@ -306,9 +313,7 @@ function PlaytestSession() {
   function openHandoff() {
     const code = parseHandoffCode(handoffInput);
     if (!code) {
-      setError(
-        'Đây không phải mã chạy thử. Dán đường dẫn hiện trong tab Chạy thử trên web.',
-      );
+      setError('Đây không phải mã chạy thử. Dán đường dẫn hiện trong tab Chạy thử trên web.');
       return;
     }
     setHandoffInput('');
@@ -409,8 +414,8 @@ function PlaytestSession() {
         <>
           <Text variant="title">Quét mã bàn giao</Text>
           <Text muted>
-            Mở tab Chạy thử trên web, bấm “Chạy thử trên điện thoại” rồi quét mã QR. Mã có hiệu lực 5
-            phút.
+            Mở tab Chạy thử trên web, bấm “Chạy thử trên điện thoại” rồi quét mã QR. Mã có hiệu lực
+            5 phút.
           </Text>
           <Card
             accessibilityLabel="Quét mã bàn giao"
@@ -491,6 +496,8 @@ function PlaytestSession() {
               )}
             </>
           )}
+
+          {step.name !== 'not-launch-session' && <EvidenceCard status={status} />}
 
           {canLaunch && choice && !grantExpired && (
             <>
@@ -592,6 +599,48 @@ function PlaytestSession() {
         </>
       )}
     </Screen>
+  );
+}
+
+const SOURCE_LABELS: Record<PlaytestEvidence['packageSource'], string> = {
+  ReleasePackage: 'Gói phát hành đã đạt QA',
+  PlaytestPackage: 'Gói chạy thử riêng (cũ)',
+};
+
+/** Mobile#132 evidence: the pinned build kind, artifact id, QA run and hashes, selectable for the test report. */
+function EvidenceCard({ status }: { status: PlaytestStatus }) {
+  let evidence: PlaytestEvidence;
+  try {
+    evidence = playtestEvidence(status);
+  } catch (issue) {
+    return <Notice error>{describePlaytestProblem(issue, 'Gói chạy thử không hợp lệ.')}</Notice>;
+  }
+  const rows: [string, string][] = [
+    ['Loại gói', SOURCE_LABELS[evidence.packageSource]],
+    ['Mã gói (artifact)', evidence.artifactId],
+    ['Lần QA', evidence.validationRunId],
+    ['Hash gói', evidence.packageHash],
+    ['Hash manifest', evidence.manifestHash],
+    ['Phiên bản kịch bản', evidence.scenarioVersionId],
+    ['Runtime', `${evidence.runtimeVersion} · ${evidence.buildTarget}`],
+  ];
+  return (
+    <Card contentStyle={{ gap: 6 }} accessibilityLabel="Bằng chứng gói chạy thử">
+      <Text variant="strong">Gói đang chạy thử</Text>
+      {rows.map(([label, value]) => (
+        <View key={label} style={{ gap: 2 }}>
+          <Text variant="small" muted>
+            {label}
+          </Text>
+          <Text variant="small" selectable>
+            {value}
+          </Text>
+        </View>
+      ))}
+      <Text variant="small" muted>
+        Chế độ thử: không tính suất, điểm hay thống kê học viên.
+      </Text>
+    </Card>
   );
 }
 

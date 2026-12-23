@@ -14,6 +14,22 @@ import { TRAINING_MODES, type TrainingMode } from '../training/session-contract.
 
 export type PlaytestState = 'Created' | 'Launching' | 'Running' | 'Completed' | 'Cancelled';
 
+/**
+ * Which build the playtest pinned (BE#259): `ReleasePackage` is the QA-passed release build of the saved version, reused
+ * for the organization 3D trial; `PlaytestPackage` is the legacy separate build. Absent means PlaytestPackage (playtests
+ * and receipts from before BE#259). The server selects the package; Mobile never chooses or builds one.
+ */
+export type PackageSource = 'PlaytestPackage' | 'ReleasePackage';
+export const PACKAGE_SOURCES: readonly PackageSource[] = ['PlaytestPackage', 'ReleasePackage'];
+
+/** The source a status or grant names; null for a value this app does not know (refused, never guessed). */
+export function packageSourceOf(
+  value: { packageSource?: unknown } | null | undefined,
+): PackageSource | null {
+  const source = value?.packageSource ?? 'PlaytestPackage';
+  return PACKAGE_SOURCES.includes(source as PackageSource) ? (source as PackageSource) : null;
+}
+
 // BE PlaytestPackageView and PlaytestLaunch share these fields, regardless of the
 // original worker job kind. A published release ID is neither required nor implied.
 type PlaytestPackage = {
@@ -24,6 +40,7 @@ type PlaytestPackage = {
   buildTarget: string;
   protocolVersion: string;
   manifestSchemaVersion: string;
+  packageSource?: PackageSource;
 };
 
 export type PlaytestStatus = {
@@ -115,14 +132,95 @@ export function playtestStep(
 export function assertPlaytestPackage(status: PlaytestStatus): void {
   const pkg = status.package;
   if (
-    !status.id || !status.scenarioVersionId || !status.revisionId || !status.buildingId ||
-    !pkg?.artifactId || !pkg.validationRunId || !isSha256(pkg.packageHash) ||
-    !isSha256(pkg.manifestHash) || pkg.buildTarget !== 'Android' ||
+    !status.id ||
+    !status.scenarioVersionId ||
+    !status.revisionId ||
+    !status.buildingId ||
+    !pkg?.artifactId ||
+    !pkg.validationRunId ||
+    !isSha256(pkg.packageHash) ||
+    !isSha256(pkg.manifestHash) ||
+    pkg.buildTarget !== 'Android' ||
     pkg.protocolVersion !== BRIDGE_PROTOCOL_VERSION ||
     pkg.manifestSchemaVersion !== MANIFEST_SCHEMA_VERSION ||
     (status.runtimeVersion != null && status.runtimeVersion !== APP_RUNTIME_VERSION)
   )
     throw new Error('Máy chủ chưa xác nhận đầy đủ gói Android và kết quả kiểm tra.');
+  if (!packageSourceOf(pkg))
+    throw new PlaytestPackageError(
+      'PACKAGE_SOURCE_UNKNOWN',
+      'Máy chủ trả loại gói chạy thử mà ứng dụng này không hỗ trợ. Hãy cập nhật FET3D.',
+    );
+}
+
+/** A client-side refusal of the pinned package; `code` feeds describePlaytestProblem. */
+export class PlaytestPackageError extends Error {
+  readonly code: 'PACKAGE_SOURCE_UNKNOWN' | 'PLAYTEST_PACKAGE_CHANGED';
+  constructor(code: 'PACKAGE_SOURCE_UNKNOWN' | 'PLAYTEST_PACKAGE_CHANGED', message: string) {
+    super(message);
+    this.code = code;
+  }
+}
+
+/**
+ * Evidence of the package this device verified and launches (Mobile#132): playtest, saved version, revision, build kind,
+ * package artifact id, QA run and both hashes. Shown on the playtest screen so the tester can compare it with the Web, with
+ * Unity#179 and, after release, with the learner package. Contains no URL, code or token.
+ */
+export type PlaytestEvidence = {
+  playtestId: string;
+  scenarioVersionId: string;
+  revisionId: string;
+  packageSource: PackageSource;
+  artifactId: string;
+  validationRunId: string;
+  packageHash: string;
+  manifestHash: string;
+  buildTarget: string;
+  runtimeVersion: string;
+};
+
+export function playtestEvidence(status: PlaytestStatus): PlaytestEvidence {
+  assertPlaytestPackage(status);
+  const pkg = status.package;
+  return {
+    playtestId: status.id,
+    scenarioVersionId: status.scenarioVersionId,
+    revisionId: status.revisionId,
+    packageSource: packageSourceOf(pkg)!,
+    artifactId: pkg.artifactId,
+    validationRunId: pkg.validationRunId,
+    packageHash: pkg.packageHash,
+    manifestHash: pkg.manifestHash,
+    buildTarget: pkg.buildTarget,
+    runtimeVersion: APP_RUNTIME_VERSION,
+  };
+}
+
+const PIN_FIELDS = [
+  'playtestId',
+  'scenarioVersionId',
+  'revisionId',
+  'packageSource',
+  'artifactId',
+  'validationRunId',
+  'packageHash',
+  'manifestHash',
+  'buildTarget',
+] as const;
+
+/**
+ * The package downloaded and verified on this device must still be the playtest's pin right before /start or a reissue:
+ * same playtest, version, revision, build kind, artifact, QA run and hashes. Anything else is a changed package; it never
+ * opens Unity and never uses a Trial unit (the server also refuses a replaced ReleasePackage with PLAYTEST_PACKAGE_STALE).
+ */
+export function assertSamePackage(verified: PlaytestEvidence, status: PlaytestStatus): void {
+  const current = playtestEvidence(status);
+  if (PIN_FIELDS.some((field) => verified[field] !== current[field]))
+    throw new PlaytestPackageError(
+      'PLAYTEST_PACKAGE_CHANGED',
+      'Gói chạy thử trên máy chủ đã khác gói đã tải và kiểm tra trên máy này.',
+    );
 }
 
 /** Compare both responses with the same short-lived launch grant before persisting it. */
@@ -134,15 +232,21 @@ export function assertCurrentLaunch(
 ): void {
   assertPlaytestPackage(latest);
   if (
-    latest.status !== 'Launching' || !latest.launchSession ||
+    latest.status !== 'Launching' ||
+    !latest.launchSession ||
     (original.boundToMobile && !latest.boundToMobile) ||
-    latest.id !== original.id || latest.buildingId !== original.buildingId ||
-    latest.revisionId !== original.revisionId || latest.runtimeVersion !== grant.runtimeVersion ||
-    grant.actorId !== accountId || latest.grant?.generation !== grant.generation ||
+    latest.id !== original.id ||
+    latest.buildingId !== original.buildingId ||
+    latest.revisionId !== original.revisionId ||
+    latest.runtimeVersion !== grant.runtimeVersion ||
+    grant.actorId !== accountId ||
+    latest.grant?.generation !== grant.generation ||
     Date.parse(latest.grant.expiresAt) !== Date.parse(grant.expiresAt)
   )
     throw new Error('Quyền mở lượt chạy thử đã thay đổi. Hãy tải lại trạng thái.');
-  assertPlaytestGrant(grant, latest);
+  assertSamePackage(playtestEvidence(original), latest);
+  // The build kind of a /start grant was already checked strictly in acquirePlaytestGrant.
+  assertPlaytestGrant(grant, latest, Date.now(), 'reissue');
 }
 
 /** A grant Mobile may hand to Unity: this playtest, the verified manifest, this app's runtime, not expired. */
@@ -150,22 +254,40 @@ export function assertPlaytestGrant(
   grant: PlaytestLaunch | null | undefined,
   status: PlaytestStatus,
   now = Date.now(),
+  operation: 'start' | 'reissue' = 'start',
 ): PlaytestLaunch {
   if (!grant?.launchGrant || grant.playtestId !== status.id)
     throw new Error('BE trả grant playtest không thuộc playtest này.');
   if (
-    !status.launchSession || !grant.artifactId || !grant.validationRunId ||
-    !grant.scenarioVersionId || grant.scenarioVersionId !== status.scenarioVersionId ||
+    !status.launchSession ||
+    !grant.artifactId ||
+    !grant.validationRunId ||
+    !grant.scenarioVersionId ||
+    grant.scenarioVersionId !== status.scenarioVersionId ||
     grant.artifactId !== status.package.artifactId ||
     grant.validationRunId !== status.package.validationRunId ||
-    grant.buildTarget !== 'Android' || status.package.buildTarget !== grant.buildTarget ||
+    grant.buildTarget !== 'Android' ||
+    status.package.buildTarget !== grant.buildTarget ||
     grant.manifestSchemaVersion !== MANIFEST_SCHEMA_VERSION ||
     status.package.manifestSchemaVersion !== grant.manifestSchemaVersion ||
-    !isSha256(grant.manifestHash) || !isSha256(grant.packageHash) ||
+    !isSha256(grant.manifestHash) ||
+    !isSha256(grant.packageHash) ||
     grant.packageHash !== status.package.packageHash ||
     grant.manifestHash !== status.package.manifestHash
   )
     throw new Error('Grant playtest không khớp package đã tải và kiểm tra SHA-256.');
+  // BE#259: /start names the pinned build kind. /launch-grants of BE#259 does not set it, so the API defaults it to
+  // PlaytestPackage; a reissue is then matched by artifact and hashes only. A grant naming a ReleasePackage for a
+  // PlaytestPackage pin, or an unknown kind, is always refused.
+  const grantSource = packageSourceOf(grant);
+  const statusSource = packageSourceOf(status.package);
+  if (
+    !grantSource ||
+    (grantSource !== statusSource && (operation === 'start' || grantSource === 'ReleasePackage'))
+  )
+    throw new Error(
+      'Grant playtest cấp cho loại gói khác gói đã ghim (ReleasePackage/PlaytestPackage).',
+    );
   if (grant.runtimeVersion !== APP_RUNTIME_VERSION)
     throw new Error(
       `Grant cấp cho runtime ${grant.runtimeVersion}, ứng dụng có runtime ${APP_RUNTIME_VERSION}.`,
@@ -308,7 +430,7 @@ export async function acquirePlaytestGrant(
       );
       if ('value' in outcome) {
         try {
-          return assertPlaytestGrant(outcome.value, current, now());
+          return assertPlaytestGrant(outcome.value, current, now(), 'start');
         } catch (issue) {
           if (!(issue instanceof GrantExpiredError)) throw issue;
         }
@@ -330,14 +452,16 @@ export async function acquirePlaytestGrant(
       );
       if ('value' in outcome) {
         try {
-          return assertPlaytestGrant(outcome.value, current, now());
+          return assertPlaytestGrant(outcome.value, current, now(), 'reissue');
         } catch (issue) {
           if (!(issue instanceof GrantExpiredError)) throw issue;
         }
       } else if (problemCode(outcome.issue) !== 'PLAYTEST_GRANT_EXPIRED') throw outcome.issue;
       key = await keys.rotate(accountId, current.id, 'reissue');
     }
-    throw new Error('Quyền mở mô phỏng liên tục báo hết hạn. Kiểm tra giờ trên điện thoại (bật giờ tự động) rồi thử lại.');
+    throw new Error(
+      'Quyền mở mô phỏng liên tục báo hết hạn. Kiểm tra giờ trên điện thoại (bật giờ tự động) rồi thử lại.',
+    );
   });
 }
 
@@ -387,7 +511,19 @@ export function describePlaytestProblem(issue: unknown, fallback: string): strin
     case 'PLAYTEST_LAUNCH_UNAVAILABLE':
       return 'Hệ thống chưa bật chạy thử. Liên hệ quản trị FET3D.';
     case 'PLAYTEST_PACKAGE_REQUIRED':
-      return 'Phiên bản kịch bản này chưa có gói mô phỏng đã kiểm tra.';
+      return 'Phiên bản kịch bản này chưa có gói mô phỏng đã dựng xong. Dựng gói trên web rồi tạo lượt chạy thử mới.';
+    case 'PLAYTEST_PACKAGE_QA_NOT_PASSED':
+      return 'Gói mô phỏng mới nhất của phiên bản này chưa đạt QA nên không chạy thử được. Sửa lỗi và dựng lại trên web.';
+    case 'PLAYTEST_PACKAGE_STALE':
+    case 'PLAYTEST_PACKAGE_CHANGED':
+      return 'Gói mô phỏng đã đổi (dựng lại, phát hành hoặc mô hình IFC thay đổi) nên lượt chạy thử này không còn dùng được. Tạo lượt chạy thử và mã QR mới trên web.';
+    case 'PLAYTEST_PACKAGE_MISMATCH':
+    case 'PACKAGE_METADATA_MISMATCH':
+      return 'Gói mô phỏng không khớp phiên bản kịch bản hoặc bản phát hành nên không mở chạy thử. Báo quản trị FET3D.';
+    case 'PLAYTEST_PACKAGE_REVOKED':
+      return 'Bản phát hành của phiên bản này đã bị thu hồi nên không chạy thử được.';
+    case 'PACKAGE_SOURCE_UNKNOWN':
+      return 'Máy chủ trả loại gói chạy thử mà ứng dụng này không hỗ trợ. Hãy cập nhật FET3D.';
     case 'IDEMPOTENCY_KEY_CONFLICT':
       return 'Yêu cầu bị trùng với một yêu cầu trước. Kéo xuống để tải lại rồi thử lại.';
     case 'RUNTIME_MISMATCH':
@@ -403,8 +539,10 @@ export function describePlaytestProblem(issue: unknown, fallback: string): strin
   if (issue instanceof PlaytestBusyError) return issue.message;
   if (issue instanceof ApiError && issue.status === 401)
     return 'Phiên đăng nhập đã hết. Đăng nhập lại bằng tài khoản tổ chức.';
+  if (issue instanceof ApiError && issue.status === 403)
+    return 'Chạy thử chỉ dành cho tài khoản tổ chức. Tài khoản học viên không mở được lượt chạy thử.';
   if (issue instanceof ApiError && issue.status === 404)
-    return 'Không tìm thấy lượt chạy thử cho tài khoản này. Kiểm tra lại tài khoản đã quét mã.';
+    return 'Không tìm thấy lượt chạy thử cho tài khoản này: lượt thuộc tài khoản hoặc tổ chức khác, hoặc tòa nhà đã ngừng hoạt động. Kiểm tra lại tài khoản đã quét mã.';
   if (issue instanceof Error && /SHA-256/.test(issue.message))
     return 'Gói đã tải trên máy bị lỗi hoặc không đầy đủ. Hãy tải lại gói.';
   return issue instanceof Error && issue.message ? issue.message : fallback;

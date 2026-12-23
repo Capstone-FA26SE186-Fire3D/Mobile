@@ -5,8 +5,11 @@ import {
   acquirePlaytestGrant,
   assertCurrentLaunch,
   assertPlaytestPackage,
+  assertSamePackage,
+  playtestEvidence,
   problemCode,
   singleFlight,
+  type PlaytestEvidence,
   type PlaytestLaunch,
   type PlaytestStatus,
 } from '@/features/playtest/playtest-flow';
@@ -46,7 +49,11 @@ import {
 } from '@/features/training/session-contract';
 import { UNITY_UNAVAILABLE_MESSAGE, unityBridge } from '@/features/training/unity-bridge.native';
 
-export type { PlaytestLaunch, PlaytestStatus } from '@/features/playtest/playtest-flow';
+export type {
+  PlaytestEvidence,
+  PlaytestLaunch,
+  PlaytestStatus,
+} from '@/features/playtest/playtest-flow';
 
 const path = (id: string, suffix = '') =>
   `/api/playtests/${encodeURIComponent(id)}${suffix ? `/${suffix}` : ''}`;
@@ -114,7 +121,12 @@ async function planPlaytestPackage(status: PlaytestStatus): Promise<PackagePlan>
   return planPackageDownload(playtestPin(status), await getPlaytestPackage(status.id));
 }
 
-export type PreparedPlaytest = { manifestPath: string; scenario: unknown };
+/** `evidence`: the pin (build kind, artifact, QA run, hashes) of the status the files were verified against. */
+export type PreparedPlaytest = {
+  manifestPath: string;
+  scenario: unknown;
+  evidence: PlaytestEvidence;
+};
 
 /** The pinned package when it is already verified on this device (re-hashed, never downloads). */
 export async function cachedPlaytestPackage(
@@ -123,7 +135,9 @@ export async function cachedPlaytestPackage(
   if (!unityBridge.available || !status.launchSession) return null;
   const pin = playtestPin(status);
   const manifestPath = await cachedPackagePath(pin);
-  return manifestPath ? { manifestPath, scenario: await readPackageScenario(pin) } : null;
+  return manifestPath
+    ? { manifestPath, scenario: await readPackageScenario(pin), evidence: playtestEvidence(status) }
+    : null;
 }
 
 /**
@@ -135,8 +149,10 @@ export async function preparePlaytestPackage(
   options: Omit<PackageDownloadOptions, 'refresh'> = {},
 ): Promise<PreparedPlaytest> {
   if (!unityBridge.available) throw new Error(UNITY_UNAVAILABLE_MESSAGE);
-  if (!status.launchSession) throw new Error('Phiên đăng nhập này không có quyền mở lượt chạy thử.');
+  if (!status.launchSession)
+    throw new Error('Phiên đăng nhập này không có quyền mở lượt chạy thử.');
   const check = captureSession();
+  const evidence = playtestEvidence(status);
   const initial = await planPlaytestPackage(status);
   check();
   const refresh = async () => {
@@ -150,7 +166,8 @@ export async function preparePlaytestPackage(
       plan.fileCount !== initial.fileCount ||
       Object.entries(initial.files).some(
         ([path, file]) =>
-          plan.files[path]?.sha256 !== file.sha256 || plan.files[path]?.sizeBytes !== file.sizeBytes,
+          plan.files[path]?.sha256 !== file.sha256 ||
+          plan.files[path]?.sizeBytes !== file.sizeBytes,
       )
     )
       throw new Error('Danh sách tệp gói chạy thử đã thay đổi khi làm mới đường dẫn.');
@@ -159,7 +176,7 @@ export async function preparePlaytestPackage(
   const manifestPath = await prepareVerifiedPackage(initial, { ...options, refresh });
   const scenario = await readPackageScenario(playtestPin(status));
   check();
-  return { manifestPath, scenario };
+  return { manifestPath, scenario, evidence };
 }
 
 class UnityRuntimeMismatch extends Error {
@@ -176,9 +193,13 @@ export async function launchPlaytest(
   mode: TrainingMode,
   accountId: string,
   manifestPath: string,
+  verified?: PlaytestEvidence,
 ): Promise<PlaytestLaunch> {
   if (!unityBridge.available) throw new Error(UNITY_UNAVAILABLE_MESSAGE);
-  if (!status.launchSession) throw new Error('Phiên đăng nhập này không có quyền mở lượt chạy thử.');
+  if (!status.launchSession)
+    throw new Error('Phiên đăng nhập này không có quyền mở lượt chạy thử.');
+  // Before the handshake, the grant and any Trial unit: the pin must still be the package verified on this device.
+  if (verified) assertSamePackage(verified, status);
   const check = captureSession(accountId);
   const mismatch = checkUnityHandshake(await unityBridge.handshake());
   if (mismatch) throw new UnityRuntimeMismatch(mismatch);
