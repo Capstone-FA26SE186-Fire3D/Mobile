@@ -5,7 +5,7 @@ import { redeemPlaytestHandoff } from '@/api/playtest';
 import { Button } from '@/components/ui/Button';
 import { StateScreen } from '@/components/ui/StateScreen';
 import { validHandoffCode } from '@/features/playtest/pending-handoff';
-import { describePlaytestProblem, handoffView } from '@/features/playtest/playtest-flow';
+import { describePlaytestProblem, handoffView, problemCode, responseMayBeLost } from '@/features/playtest/playtest-flow';
 import { saveRecentPlaytest } from '@/features/playtest/recent-playtest';
 import { useSession } from '@/store/SessionProvider';
 
@@ -15,6 +15,7 @@ export default function PlaytestHandoffScreen() {
   const { account, setPendingHandoffCode, signOut } = useSession();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [retryable, setRetryable] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const view = handoffView(valid, account);
 
@@ -22,16 +23,23 @@ export default function PlaytestHandoffScreen() {
     if (view !== 'redeem' || !account) return;
     let active = true;
     setBusy(true);
+    setRetryable(false);
     setError('');
     redeemPlaytestHandoff(code)
       .then(async (status) => {
         if (!active) return;
         await saveRecentPlaytest(account.id, status.id);
+        if (!active) return;
         await setPendingHandoffCode(null);
+        if (!active) return;
         router.replace({ pathname: '/playtest', params: { id: status.id } });
       })
       .catch((issue) => {
-        if (active) setError(describePlaytestProblem(issue, 'Không nhận được mã chạy thử.'));
+        if (!active) return;
+        const invalid = problemCode(issue)?.startsWith('PLAYTEST_HANDOFF_');
+        if (invalid) void setPendingHandoffCode(null).catch(() => undefined);
+        setRetryable(responseMayBeLost(issue));
+        setError(describePlaytestProblem(issue, 'Không nhận được mã chạy thử.'));
       })
       .finally(() => {
         if (active) setBusy(false);
@@ -91,12 +99,14 @@ export default function PlaytestHandoffScreen() {
       <StateScreen
         icon={X}
         tone="danger"
-        ribbon="Mã không hợp lệ"
-        title="Mã bàn giao đã dùng, hết hạn hoặc bị thu hồi"
+        ribbon={retryable ? 'Mất kết nối' : 'Mã không hợp lệ'}
+        title={retryable ? 'Chưa nhận được phản hồi' : 'Mã bàn giao đã dùng, hết hạn hoặc bị thu hồi'}
         body={
           view === 'invalid'
             ? 'Mã chạy thử không hợp lệ hoặc bị thiếu. Hãy tạo mã mới trên web rồi quét lại.'
-            : `${error} Mã chỉ dùng được một lần trong 5 phút.`
+            : retryable
+              ? 'Thử lại ngay trên phiên đăng nhập này để kiểm tra lượt cũ.'
+              : error
         }
         actions={
           <>

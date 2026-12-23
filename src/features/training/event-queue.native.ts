@@ -426,11 +426,15 @@ export async function saveLaunch(
 ): Promise<void> {
   const db = await database();
   await db.withExclusiveTransactionAsync(async (txn) => {
-    const previous = await txn.getFirstAsync<{ state: string }>(
-      'SELECT state FROM session_launches WHERE session_id=?',
+    const previous = await txn.getFirstAsync<Pick<LaunchRow, 'state' | 'kind' | 'account_id' | 'generation'>>(
+      'SELECT state, kind, account_id, generation FROM session_launches WHERE session_id=?',
       sessionId,
     );
-    if (kind === 'Playtest' && previous && previous.state !== 'launched') {
+    if (kind === 'Playtest' && previous) {
+      if (previous.kind !== kind || previous.account_id !== accountId ||
+          previous.state === 'launched' || previous.generation >= generation)
+        throw new Error('Không thể thay thế lần mở đã xác nhận hoặc chưa được cấp lại.');
+
       await txn.runAsync('DELETE FROM unity_events WHERE session_id=?', sessionId);
       await txn.runAsync('DELETE FROM session_completions WHERE session_id=?', sessionId);
       await txn.runAsync(
@@ -474,10 +478,22 @@ export async function getLaunch(sessionId: string): Promise<LaunchRow | null> {
   );
 }
 
-export async function markLaunched(nativeId: number, sessionId: string): Promise<void> {
+export async function markLaunched(
+  nativeId: number,
+  sessionId: string,
+  rejection?: string,
+): Promise<void> {
   const db = await database();
   await db.withExclusiveTransactionAsync(async (txn) => {
     await txn.runAsync('UPDATE bridge_messages SET handled=1 WHERE native_id=?', nativeId);
+    if (rejection) {
+      await txn.runAsync(
+        "UPDATE session_launches SET sync_state='recovery', recovery_code=? WHERE session_id=?",
+        rejection,
+        sessionId,
+      );
+      return;
+    }
     await txn.runAsync(
       "UPDATE session_launches SET state='launched' WHERE session_id=?",
       sessionId,

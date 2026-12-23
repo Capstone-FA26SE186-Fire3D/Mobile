@@ -32,13 +32,30 @@ export type GoogleExchangeResponse = {
   expiresAt?: string | null;
   onboarding?: { email?: string | null; fullName?: string | null } | null;
 };
-type StoredSession = { accessToken: string; refreshToken: string };
+type StoredSession = { accessToken: string; refreshToken: string; accountId?: string };
 
 const SESSION_KEY = 'fire3d.auth.session.v1';
 // Last profile the API confirmed: lets the app open signed-in when it starts without a network.
 const ACCOUNT_KEY = 'fire3d.auth.account.v1';
 let currentSession: StoredSession | null = null;
 let refreshPromise: Promise<Account> | null = null;
+let loginEpoch = 0;
+
+// Rotating tokens keeps the login. A logout or a new login, even by the same
+// person, must stop a pending playtest operation before it can use another family.
+export function captureSession(accountId?: string) {
+  const epoch = loginEpoch;
+  return () => {
+    if (epoch !== loginEpoch ||
+        (accountId && currentSession?.accountId && currentSession.accountId !== accountId))
+      throw new Error('Phiên đăng nhập đã thay đổi. Hãy mở lại lượt chạy thử.');
+  };
+}
+
+function changeLogin() {
+  loginEpoch++;
+  refreshPromise = null;
+}
 
 // Native keeps secrets in the Keychain/Keystore; web (dev/e2e only) falls back to localStorage.
 async function storeGet(key: string): Promise<string | null> {
@@ -82,7 +99,12 @@ async function readSession(): Promise<StoredSession | null> {
       'refreshToken' in value &&
       typeof value.refreshToken === 'string'
     ) {
-      currentSession = { accessToken: value.accessToken, refreshToken: value.refreshToken };
+      currentSession = {
+        accessToken: value.accessToken,
+        refreshToken: value.refreshToken,
+        accountId: 'accountId' in value && typeof value.accountId === 'string'
+          ? value.accountId : undefined,
+      };
       return currentSession;
     }
   } catch {
@@ -93,7 +115,9 @@ async function readSession(): Promise<StoredSession | null> {
 }
 
 async function saveSession(session: StoredSession): Promise<void> {
+  const check = captureSession();
   await storeSet(SESSION_KEY, JSON.stringify(session));
+  check();
   currentSession = session;
 }
 
@@ -131,7 +155,7 @@ const WEB_ONLY_ROLES: Record<string, string> = {
     'Tài khoản quản trị dùng trên web tại fet3d.io.vn, không dùng trên ứng dụng điện thoại.',
 };
 
-async function acceptAuthentication(response: LoginResponse): Promise<Account> {
+async function acceptAuthentication(response: LoginResponse, refreshing = false): Promise<Account> {
   const role = response?.user?.role;
   if (typeof role === 'string' && Object.hasOwn(WEB_ONLY_ROLES, role))
     throw new Error(WEB_ONLY_ROLES[role]);
@@ -146,12 +170,14 @@ async function acceptAuthentication(response: LoginResponse): Promise<Account> {
       'Phiên đăng nhập không hợp lệ hoặc loại tài khoản này chưa dùng được trên ứng dụng.',
     );
   }
-  await saveSession(response);
+  if (!refreshing) changeLogin();
+  await saveSession({ ...response, accountId: response.user.id });
   await cacheAccount(response.user);
   return response.user;
 }
 
 export async function clearSession(): Promise<void> {
+  changeLogin();
   currentSession = null;
   clearQrCache();
   await Promise.all([storeDelete(SESSION_KEY), storeDelete(ACCOUNT_KEY)]);
@@ -245,21 +271,27 @@ export async function registerTrainee(input: RegisterTraineeInput): Promise<Acco
 
 async function refreshSession(session: StoredSession): Promise<Account> {
   if (refreshPromise) return refreshPromise;
-  refreshPromise = (async () => {
+  const check = captureSession(session.accountId);
+  const flight = (async () => {
     const response = await apiClient.request<LoginResponse>('/api/auth/refresh', {
       json: { refreshToken: session.refreshToken },
     });
+    check();
     try {
-      return await acceptAuthentication(response);
+      if (session.accountId && response.user?.id !== session.accountId)
+        throw new Error('Tài khoản trả về không khớp phiên đăng nhập.');
+      return await acceptAuthentication(response, true);
     } catch (issue) {
+      check();
       await clearSession();
       throw issue;
     }
   })();
+  refreshPromise = flight;
   try {
-    return await refreshPromise;
+    return await flight;
   } finally {
-    refreshPromise = null;
+    if (refreshPromise === flight) refreshPromise = null;
   }
 }
 
@@ -275,7 +307,9 @@ async function requestWithSessionMeta<T>(
   path: string,
   options: ApiRequestOptions = {},
 ): Promise<{ data: T; etag: string | null }> {
+  const check = captureSession();
   const session = await readSession();
+  check();
   if (!session) throw new ApiError('Phiên đăng nhập đã hết. Vui lòng đăng nhập lại.', 401);
   try {
     return await apiClient.requestWithMeta<T>(path, {
@@ -283,16 +317,19 @@ async function requestWithSessionMeta<T>(
       accessToken: session.accessToken,
     });
   } catch (error) {
+    check();
     if (!(error instanceof ApiError) || error.status !== 401) throw error;
     try {
       if (currentSession?.accessToken === session.accessToken) await refreshSession(session);
     } catch (refreshError) {
+      check();
       if (refreshError instanceof ApiError && [400, 401, 403].includes(refreshError.status)) {
         await clearSession();
       }
       throw refreshError;
     }
     const refreshed = await readSession();
+    check();
     if (!refreshed) throw new ApiError('Phiên đăng nhập đã hết. Vui lòng đăng nhập lại.', 401);
     return apiClient.requestWithMeta<T>(path, { ...options, accessToken: refreshed.accessToken });
   }
